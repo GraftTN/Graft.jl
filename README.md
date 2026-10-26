@@ -237,14 +237,22 @@ does not imply that every variant in the paper is implemented.
 
    **Provenance:** Basis for constructing TTNOs from operator sums through state diagrams.
 
-2. **Tree-network architecture** — *implemented; PyTreeNet design reference*
+2. **Optimal symbolic TTNO construction (bipartite cover + SGE)** — *implemented; restricted algorithmic basis*
+
+   H. Çakır, R. M. Milbradt, and C. B. Mendl, “Optimal symbolic construction of matrix product operators and tree tensor network operators,” *Physical Review B* **112**, 035101 (2025).
+   [DOI](https://doi.org/10.1103/8993-8xn5) ·
+   [arXiv](https://arxiv.org/abs/2502.18630)
+
+   **Provenance:** Basis for the opt-in `compile_ttno` optimizers in `GraftStateDiagram`: `GammaCoverOptimizer` (bipartite-graph minimum vertex cover at each cut) and `SGEOptimizer` (symbolic Gaussian elimination before the cover). Graft restricts elimination to exact formal proportionality over opaque coefficient atoms, never compares floating-point values, and keeps the raw cover on ties, so it helps when terms share prefactors and reduces to the raw cover for generic coefficients.
+
+3. **Tree-network architecture** — *implemented; PyTreeNet design reference*
 
    R. M. Milbradt, Q. Huang, and C. B. Mendl, “PyTreeNet: A Python Library for easy Utilisation of Tree Tensor Networks,” arXiv:2407.13249 (2024).
    [arXiv](https://arxiv.org/abs/2407.13249)
 
    **Provenance:** Informs the package's tree-network organization, terminology, and parts of its TDVP implementation lineage.
 
-3. **pyTTN adaptive tree dynamics** — *implemented; CBE predictor basis*
+4. **pyTTN adaptive tree dynamics** — *implemented; CBE predictor basis*
 
    L. P. Lindoy, D. Rodrigo-Albert, Y. Rath, and I. Rungger, “pyTTN: An Open Source Toolbox for Open and Closed System Quantum Dynamics Simulations Using Tree Tensor Networks,” arXiv:2503.15460 (2025).
    [arXiv](https://arxiv.org/abs/2503.15460)
