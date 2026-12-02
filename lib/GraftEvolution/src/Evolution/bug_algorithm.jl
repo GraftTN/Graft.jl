@@ -135,8 +135,71 @@ function _bug_reference(snapshot::TTNS{S,T}, basis, coframes, n::Int,
     return TTNS(t, tensors, n)
 end
 
+function _bug_basis_pass!(basis, embeddings, errors, snapshot::TTNS{S,T}, H,
+                          coframes, order, subtrees, frame_atol, memory_cap) where {S,T}
+    t = topology(snapshot)
+    for n in order
+        n == t.root && continue
+        reference = _bug_reference(snapshot, snapshot.tensors, coframes, n,
+            order, subtrees, memory_cap; descendants=basis)
+        target_size = dim(space(reference[n]))
+        _bug_local_admission(memory_cap, T, 16 * widen(target_size))
+        kept = bug_transform_legs(snapshot[n], map(c -> embeddings[c], t.children[n]))
+        field = bug_project_field(reference, snapshot, H, n; memory_cap_bytes=memory_cap)
+        result = bug_enlarge_frame(kept, field; atol=frame_atol)
+        basis[n] = result.frame
+        embeddings[n] = result.old_embedding
+        errors[n] = Float64(result.error)
+    end
+    return nothing
+end
+
+function _bug_corange_pass!(coframes, embeddings, errors, old_coframes,
+                            snapshot::TTNS{S,T}, H, basis, basis_embeddings,
+                            order, subtrees, frame_atol, memory_cap) where {S,T}
+    t = topology(snapshot)
+    root_children = t.children[t.root]
+    matrix_case = length(root_children) == 2 && !hasphys(snapshot, t.root) &&
+        dim(virtualspace(snapshot, root_children[1])) == dim(virtualspace(snapshot, root_children[2]))
+    for n in preorder(t), (slot, child) in enumerate(t.children[n])
+        old = old_coframes[child]
+        # After moving child slot to the domain, the parent's co-range mode
+        # is the last codomain factor. The physical mode has no embedding.
+        maps = ntuple(numout(old)) do j
+            j == numout(old) && return embeddings[n]
+            flat_slot = j < slot ? j : j + 1
+            return flat_slot <= length(t.children[n]) ? basis_embeddings[t.children[n][flat_slot]] : nothing
+        end
+        lifted_space = space(old)
+        for (j, M) in pairs(maps)
+            M === nothing || (lifted_space = transform_leg_space(lifted_space, only(codomain(M)), j))
+        end
+        _bug_local_admission(memory_cap, T, 16 * widen(dim(lifted_space)))
+        kept = bug_transform_legs(old, maps)
+        if matrix_case && n == t.root
+            # With no physical root leg the full complementary coordinate is
+            # the opposite child's B space (with the fixed root charge leg).
+            coordinate = fuse(codomain(kept))
+            frame = isometry(T, codomain(kept) ← coordinate)
+            overlap = frame' * kept
+            coframes[child] = frame
+            embeddings[child] = overlap
+            errors[child] = Float64(norm(kept - frame * overlap))
+        else
+            reference = _bug_reference(snapshot, basis, coframes, n, order, subtrees,
+                                       memory_cap; old_child=child)
+            field = bug_project_field(reference, snapshot, H, n; memory_cap_bytes=memory_cap)
+            result = bug_enlarge_frame(kept, bug_leg_frame(field, slot); atol=frame_atol)
+            coframes[child] = result.frame
+            embeddings[child] = result.old_embedding
+            errors[child] = Float64(result.error)
+        end
+    end
+    return nothing
+end
+
 function _bug_prepare(snapshot::TTNS{S,T}, H::TTNO{S,T},
-                      order_policy::ParallelBUG1;
+                      order_policy::Union{ParallelBUG1,ParallelBUG2V2};
                       frame_atol, memory_cap_bytes::Int, contraction_optimize::Bool) where {S,T}
     t = topology(snapshot)
     center(snapshot) == t.root || throw(ArgumentError("BUG preparation requires a root-centered snapshot"))
@@ -154,6 +217,12 @@ function _bug_prepare(snapshot::TTNS{S,T}, H::TTNO{S,T},
     basis_errors = Vector{Union{Nothing,Float64}}(nothing, nnodes(t))
     co_errors = similar(basis_errors)
     fill!(co_errors, nothing)
+    if order_policy isa ParallelBUG2V2
+        _bug_basis_pass!(basis, basis_embeddings, basis_errors, snapshot, H,
+            old_coframes, order, subtrees, frame_atol, memory_cap_bytes)
+        _bug_corange_pass!(coframes, co_embeddings, co_errors, old_coframes,
+            snapshot, H, basis, basis_embeddings, order, subtrees, frame_atol, memory_cap_bytes)
+    end
     initials = similar(snapshot.tensors)
     maps = EffectiveMap[]
     storage = (snapshot, H, basis, old_coframes, coframes, basis_embeddings,
@@ -168,7 +237,8 @@ function _bug_prepare(snapshot::TTNS{S,T}, H::TTNO{S,T},
         transient = remaining - Base.summarysize(reference)
         transient > 0 || throw(BUGCoreMemoryError(
             memory_cap_bytes - transient, memory_cap_bytes))
-        initials[n] = weighted[n]
+        initials[n] = order_policy isa ParallelBUG1 ? weighted[n] :
+            bug_project_state(reference, snapshot, n; memory_cap_bytes=transient)
         push!(maps, bug_reduced_field(reference, H, n;
             optimize=contraction_optimize, memory_cap_bytes=transient))
     end
@@ -242,8 +312,14 @@ function _bug_reconcile(prepared::_BUGPreparation{O,S,T}, proposals::Vector{_BUG
         for (slot, c) in enumerate(children)
             child_frame = frames[c]
             iszero(dim(domain(child_frame.complement))) && continue
-            singles[slot] = _bug_first_order_block(prepared, n, c, child_frame.complement, frames,
-                                                   proposal.dz, memory_cap_bytes)
+            singles[slot] = if prepared.order isa ParallelBUG1
+                _bug_first_order_block(prepared, n, c, child_frame.complement, frames,
+                                       proposal.dz, memory_cap_bytes)
+            else
+                # The residual factor is already the evolved endpoint. A
+                # second step scale, or an adjoint of Qhat, is incorrect.
+                bug_prolongate_leg(child_frame.factor, prepared.coframes[c], proposal.endpoint, slot)
+            end
         end
         active = count(!isnothing, singles)
         blocks = BUGStructuredCore(proposal.endpoint, singles, old_embeddings, new_embeddings)
