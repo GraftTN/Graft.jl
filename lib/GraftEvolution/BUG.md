@@ -46,8 +46,8 @@ implemented. TEBD and FixedBUG remain separate deferred kernels.
 
 Execution uses `GraftParallel.SerialProposals()` by default. The explicit
 `ThreadedProposals()` policy permits bounded outer fan-out, with deterministic
-topology-ordered reconciliation. It requires single-threaded BLAS and tensor
-transformers to avoid nested oversubscription. The library does not silently
+topology-ordered reconciliation. It requires single-threaded BLAS, Strided,
+and tensor transformers to avoid nested oversubscription. The library does not silently
 change process-global threading. The report distinguishes actual threaded
 execution from serial fallback and records admitted memory estimates; these
 are not measured peak RSS or performance claims.

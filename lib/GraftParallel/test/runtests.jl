@@ -1,5 +1,6 @@
 using GraftParallel
 using Test
+include("proposals.jl")
 
 @testset "GraftParallel process-startup runtime policy" begin
     configured = configure_parallel_runtime!()
