@@ -6,6 +6,7 @@ using GraftNetworks: TTNS, check_arrows
 using GraftContractions: EnvCache, cache_diagnostics, env!, env_cache_stats,
     inner, invalidate_node!
 using Random: Xoshiro, randn
+include("bug_fields.jl")
 
 const _C = GraftContractions.Contractions
 

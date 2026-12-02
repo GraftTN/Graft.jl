@@ -27,6 +27,8 @@ export ParallelRuntimeConfig, ParallelRuntimeConfigurationError,
     BoundedFanoutDiagnostics, BoundedFanoutAdmissionError,
     BoundedFanoutItemError,
     parallel_runtime_config, threaded_foreach, bounded_threaded_foreach,
+    AbstractProposalExecution, SerialProposals,
+    proposal_foreach,
     configure_parallel_runtime!,
     AbstractDistributedContext, AbstractRootDrivenContext,
     mpi_context, distributed_rank,
@@ -713,5 +715,7 @@ _indexable_items(xs) = collect(xs)
     end
     return nothing
 end
+
+include("proposals.jl")
 
 end # module Parallel

@@ -37,3 +37,4 @@ end
 end
 
 include("global_subspace_expansion.jl")
+include("bug_frames.jl")

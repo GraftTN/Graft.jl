@@ -51,7 +51,7 @@ export @tensor, ncon, contract_pair, pair_cost, pair_workload_profile,
     contract_pair_compatible
 # Graft-defined
 export FermionSector, AbelianSector, TruncationScheme, truncspec, split_svd,
-    split_svd_with_error, svd_factor_leg_with_error,
+    split_svd_with_error, svd_factor_leg_with_error, svd_factor_leg_report,
     absorb_on_leg, transform_leg, transform_leg_space,
     orth_factor_leg,
     trivialspace, ones_tensor,
@@ -627,6 +627,48 @@ function svd_factor_leg_with_error(A::AbstractTensorMap, k::Int,
     U, S, Vᴴ, discarded = split_svd_with_error(t, ts)
     Q = permute(U, _restore_perm(N, No, k))        # leg k has space dual(Y)
     return Q, S * Vᴴ, Float64(discarded)
+end
+
+"""
+    svd_factor_leg_report(A, k, policy) -> (Q, link, report)
+
+Use the same truncation policy as `svd_factor_leg_with_error`, keeping the
+discarded sector spectra and the active restriction from one compact SVD.
+"""
+function svd_factor_leg_report(A::AbstractTensorMap, k::Int, ts::TruncationScheme)
+    N, No = numind(A), numout(A)
+    1 <= k <= No || throw(ArgumentError("leg $k is not a codomain leg (numout=$No)"))
+    t = permute(A, (_others(N, k), (k,)))
+    factors = svd_compact(t)
+    mak = TensorKit.MatrixAlgebraKit
+    (U, S, Vᴴ), selected = mak.truncate(TensorKit.svd_trunc!, factors, truncspec(ts))
+    values = mak.diagview(factors[2])
+    tails = Pair{sectortype(spacetype(A)),Vector{eltype(factors[2])}}[]
+    for (q, v) in pairs(values)
+        kept = falses(length(v))
+        kept[selected[q]] .= true
+        dropped = v[.!kept]
+        isempty(dropped) || push!(tails, q => dropped)
+    end
+
+    retained = dim(domain(U))
+    full = dim(domain(factors[1]))
+    disposition = if retained == full
+        :none
+    elseif ts.maxdim == typemax(Int)
+        :tolerance
+    else
+        tolerance = truncspec(TruncationScheme(;
+            ts.atol, ts.rtol, ts.discarded_weight))
+        tolerance_selected = mak.findtruncated_svd(values, tolerance)
+        tolerance_rank = sum(
+            dim(q) * length(v[tolerance_selected[q]]) for (q, v) in pairs(values);
+            init=0)
+        retained < tolerance_rank ? :cap : :tolerance
+    end
+    discarded_norm = mak.truncation_error(values, selected)
+    Q = permute(U, _restore_perm(N, No, k))
+    return Q, S * Vᴴ, (; tails, discarded_norm, disposition)
 end
 
 end # module Backend

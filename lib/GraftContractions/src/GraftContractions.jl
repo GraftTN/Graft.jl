@@ -25,7 +25,8 @@ using .Contractions: EnvCache, env!, build_env, invalidate_node!,
     OrientedTwoSiteFactorFrame, oriented_two_site_factor_frame,
     contract_oriented_two_site, contract_source_factor,
     contract_target_factor, contract_projected_two_site,
-    contract_biprojected_two_site
+    contract_biprojected_two_site,
+    bug_reduced_field, bug_project_state, bug_project_field
 
 export Backend, Trees, Networks, Planning, Parallel, Contractions
 export EnvCache, env!, build_env, invalidate_node!,
@@ -40,7 +41,8 @@ export EnvCache, env!, build_env, invalidate_node!,
     OrientedTwoSiteFactorFrame, oriented_two_site_factor_frame,
     contract_oriented_two_site, contract_source_factor,
     contract_target_factor, contract_projected_two_site,
-    contract_biprojected_two_site
+    contract_biprojected_two_site,
+    bug_reduced_field, bug_project_state, bug_project_field
 
 include("precompile.jl")
 

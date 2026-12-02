@@ -17,7 +17,10 @@ using .Networks: TTNS, TTNO, TTNDO, topology, center, hasphys, physleg,
     invalidate_node!, invalidate_edge!, pivotal_link, compress!,
     TTNOCompressionSectorReport, TTNOCompressionEdgeReport,
     TTNOCompressionReport, TTNOExactChannelRelation, TTNOExactProvenance,
-    TTNOExactWitness
+    TTNOExactWitness, BUGFrameUnion, BUGStructuredCore, BUGCoreMemoryError,
+    BUGTruncationEdge, BUGTruncationReport, bug_enlarge_frame, bug_leg_frame,
+    bug_restore_leg_frame, bug_transform_legs, bug_prolongate_leg,
+    bug_materialize_core, bug_truncate!
 
 export Backend, Trees, Planning, Networks
 export TTNS, TTNO, TTNDO, topology, center, hasphys, physleg,
@@ -28,7 +31,10 @@ export TTNS, TTNO, TTNDO, topology, center, hasphys, physleg,
     invalidate_node!, invalidate_edge!, pivotal_link, compress!,
     TTNOCompressionSectorReport, TTNOCompressionEdgeReport,
     TTNOCompressionReport, TTNOExactChannelRelation, TTNOExactProvenance,
-    TTNOExactWitness
+    TTNOExactWitness, BUGFrameUnion, BUGStructuredCore, BUGCoreMemoryError,
+    BUGTruncationEdge, BUGTruncationReport, bug_enlarge_frame, bug_leg_frame,
+    bug_restore_leg_frame, bug_transform_legs, bug_prolongate_leg,
+    bug_materialize_core, bug_truncate!
 
 include("precompile.jl")
 
