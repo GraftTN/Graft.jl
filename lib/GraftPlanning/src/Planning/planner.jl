@@ -10,6 +10,10 @@ function _heuristic_tree(spec::ContractionSpec)
 end
 
 function _optimaltree(spec::ContractionSpec, label_dims::Dict{Int,Int})
+    # TensorOperations.optimaltree requires strictly positive index costs; a
+    # zero-dimensional leg yields maxcost == 0 and loops indefinitely. Skip this
+    # optional candidate so env-first / memory-greedy / sector-exact decide cleanly.
+    any(<=(0), values(label_dims)) && return nothing
     # TensorOperations optimizes dense FLOPs. We later score its candidate
     # ourselves and retain the Phase-1 memory-safe plan if its peak is worse.
     optdata = Dict{Int,Float64}(label => Float64(d) for (label, d) in label_dims)

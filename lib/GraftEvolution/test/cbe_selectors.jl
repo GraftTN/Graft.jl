@@ -2,10 +2,14 @@ import GraftFoundation
 import GraftEvolution
 import Random
 using GraftEvolution: AbstractCBE, CBESelectionInfo, LGVDCBEInfo,
-    PredictorCBE, PredictorLegacyCBE, NaiveCBE, LGVDCBE, TDVP1_CBE
-using GraftFoundation: TensorMap, blocks, catdomain, codomain, domain, dim,
-    FermionParity, Vect, left_null, mps_topology, norm, permute,
-    star_topology, ℂ, ←, ⊗
+    PredictorCBE, PredictorLegacyCBE, NaiveCBE, LGVDCBE, TDVP1_CBE, step!
+using GraftFoundation: TensorMap, TruncationScheme, binary_topology, blocks, catdomain,
+    codomain, domain, dim, FermionParity, Vect, isleaf, left_null, mps_topology, nnodes,
+    nodeid, norm, permute, star_topology, ℂ, ←, ⊗
+using GraftNetworks: center, check_arrows, virtualspace
+using GraftSymbolic: OpSum, SiteOp, Term, spin_ops
+using GraftTTNOBuild: ttno_from_opsum
+using GraftTestUtils: product_ttns
 using LinearAlgebra: adjoint, transpose
 using Random: Xoshiro, randn!
 using Test
@@ -232,4 +236,62 @@ end
 
     @test _CBE._lgvd_require_chain(mps_topology(4)) === nothing
     @test_throws ArgumentError _CBE._lgvd_require_chain(star_topology(3, 1))
+end
+
+@testset "zero-dimensional CBE complements exit cleanly without planner hang" begin
+    M_empty_cod = zeros(ComplexF64, ℂ^0 ← ℂ^2)
+    M_empty_dom = zeros(ComplexF64, ℂ^2 ← ℂ^0)
+    theta = _cbe_random_map(Xoshiro(77), ℂ^2, ℂ^1)
+    pred = PredictorCBE(max_add=4, spawn_threshold=1e-12, neigs=2, krylovdim=4)
+    naive = NaiveCBE(rng=Xoshiro(78), max_add=4, rsvd=true)
+    for M in (M_empty_cod, M_empty_dom)
+        dirs, info = _CBE._cbe_predictor_directions(pred, (; M, Θ=theta), -0.05im, 4)
+        @test isnothing(dirs) && info.available_rank == 0 && info.selected_rank == 0
+        ndirs, ninfo = _CBE._cbe_naive_directions(naive, M, 4)
+        @test isnothing(ndirs) && ninfo.available_rank == 0 && ninfo.selected_rank == 0
+        odirs, oinfo = _CBE._cbe_naive_exact_oracle(naive, (; M, Θ=theta), 4)
+        @test isnothing(odirs) && oinfo.available_rank == 0 && oinfo.selected_rank == 0
+    end
+
+    SP = spin_ops()
+    # 1) Leaves-only binary tree: internal nodes have 0-dim complement Np on product states.
+    tb = binary_topology(2)
+    bsites = [nodeid(tb, n) for n in 1:nnodes(tb) if isleaf(tb, n)]
+    bphys = Dict(s => SP.P for s in bsites)
+    Hb = OpSum()
+    for s in bsites
+        Hb += Term(-1.0, SiteOp(s, :X, SP.X))
+    end
+    for k in 1:(length(bsites) - 1)
+        Hb += Term(-1.0, SiteOp(bsites[k], :Z, SP.Z), SiteOp(bsites[k + 1], :Z, SP.Z))
+    end
+    Hbt = ttno_from_opsum(Hb, tb, bphys; hermitian=true)
+    psib = product_ttns(ComplexF64, tb, Dict(s => ComplexF64[1, 0] for s in bsites))
+    evb = TDVP1_CBE(cbe=PredictorCBE(max_add=4, spawn_threshold=1e-12, neigs=4, krylovdim=8),
+                    order=2, trunc=TruncationScheme(maxdim=8), verbose=false)
+    for _ in 1:2
+        step!(evb, psib, Hbt, -0.05im)
+    end
+    @test check_arrows(psib) && isapprox(norm(psib[center(psib)]), 1.0; atol=1e-12)
+
+    # 2) MPS-4: boundary leaf reaches chi == 2 on step 1 so dim(Na) == 0 on step 2+.
+    tm = mps_topology(4)
+    msites = [Symbol(:site, k) for k in 1:4]
+    mphys = Dict(s => SP.P for s in msites)
+    Hm = OpSum()
+    for s in msites
+        Hm += Term(-1.0, SiteOp(s, :X, SP.X))
+    end
+    for k in 1:3
+        Hm += Term(-1.0, SiteOp(msites[k], :Z, SP.Z), SiteOp(msites[k + 1], :Z, SP.Z))
+    end
+    Hmt = ttno_from_opsum(Hm, tm, mphys; hermitian=true)
+    psim = product_ttns(ComplexF64, tm, Dict(s => ComplexF64[1, 0] for s in msites))
+    evm = TDVP1_CBE(cbe=PredictorCBE(max_add=4, spawn_threshold=1e-12, neigs=4, krylovdim=8),
+                    order=2, trunc=TruncationScheme(maxdim=8), verbose=false)
+    for _ in 1:3
+        step!(evm, psim, Hmt, -0.05im)
+    end
+    @test check_arrows(psim) && isapprox(norm(psim[center(psim)]), 1.0; atol=1e-12)
+    @test maximum(dim(virtualspace(psim, n)) for n in 1:nnodes(tm) if tm.parent[n] != 0) >= 2
 end

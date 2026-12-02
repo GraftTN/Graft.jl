@@ -456,6 +456,7 @@ function _cbe_dense_krylov_directions(M::AbstractTensorMap, maxrank::Int,
     maxrank <= 0 && return nothing, Float64[], :krylov_svd
     Vcod = fuse(codomain(M))
     Vdom = fuse(domain(M))
+    (dim(Vcod) == 0 || dim(Vdom) == 0) && return nothing, Float64[], :krylov_svd
     # A single TensorMap start represents one conserved sector. It is a safe
     # global start only for the trivial dense sector; graded maps fall back to
     # TensorKit's exact sector-aware SVD in the caller.
@@ -494,6 +495,7 @@ function _cbe_dense_krylov_directions(
     maxrank <= 0 && return nothing, Float64[], :krylov_svd
     Vcod = fuse(_cbe_projected_codomain(operator))
     Vdom = fuse(_cbe_projected_domain(operator))
+    (dim(Vcod) == 0 || dim(Vdom) == 0) && return nothing, Float64[], :krylov_svd
     sectortype(Vcod) === Trivial && sectortype(Vdom) === Trivial ||
         return nothing, Float64[], :exact_svd_sector_fallback
 
@@ -537,7 +539,9 @@ function _cbe_factorized_predictor_directions(
     denom = max(core_norm, eps(Float64))
     cutoff = iszero(dz) ? Inf :
         strategy.spawn_threshold * denom / Float64(abs(dz))
-    budget = min(room, strategy.max_add, strategy.neigs)
+    available = min(dim(_cbe_projected_codomain(operator)),
+                    dim(_cbe_projected_domain(operator)))
+    budget = min(room, strategy.max_add, strategy.neigs, available)
     directions, sigmas, solver = if isfinite(cutoff) && budget > 0
         try
             _cbe_dense_krylov_directions(
@@ -560,8 +564,6 @@ function _cbe_factorized_predictor_directions(
     score_max = isempty(sigmas) ? 0.0 :
         Float64(abs(dz)) * first(sigmas) / denom
     selected = directions === nothing ? 0 : _cbe_rank(directions)
-    available = min(dim(_cbe_projected_codomain(operator)),
-                    dim(_cbe_projected_domain(operator)))
     info = CBESelectionInfo(
         :predictor, solver, available, selected, selected,
         projection_norm, core_norm, Float64(cutoff), score_max, true)
@@ -590,10 +592,11 @@ end
 function _cbe_predictor_directions(strategy::PredictorCBE,
                                    core, dz::Number, room::Int)
     core_norm = Float64(norm(core.Θ))
-    projection_norm = Float64(norm(core.M))
+    available = min(dim(codomain(core.M)), dim(domain(core.M)))
+    projection_norm = available == 0 ? 0.0 : Float64(norm(core.M))
     denom = max(core_norm, eps(Float64))
     cutoff = iszero(dz) ? Inf : strategy.spawn_threshold * denom / Float64(abs(dz))
-    budget = min(room, strategy.max_add, strategy.neigs)
+    budget = min(room, strategy.max_add, strategy.neigs, available)
     directions, sigmas, solver = if isfinite(cutoff) && budget > 0
         try
             _cbe_dense_krylov_directions(
@@ -611,7 +614,6 @@ function _cbe_predictor_directions(strategy::PredictorCBE,
     end
     score_max = isempty(sigmas) ? 0.0 : Float64(abs(dz)) * first(sigmas) / denom
     selected = directions === nothing ? 0 : _cbe_rank(directions)
-    available = min(dim(codomain(core.M)), dim(domain(core.M)))
     info = CBESelectionInfo(:predictor, solver, available, selected,
                             selected, projection_norm, core_norm,
                             Float64(cutoff), score_max, true)
@@ -642,7 +644,9 @@ function _cbe_implicit_rsvd_directions(strategy::NaiveCBE, factors, budget::Int)
 end
 
 function _cbe_naive_directions(strategy::NaiveCBE, factors, room::Int)
-    budget = min(room, strategy.max_add)
+    available = min(dim(_cbe_projected_codomain(factors)),
+                    dim(_cbe_projected_domain(factors)))
+    budget = min(room, strategy.max_add, available)
     directions, exact, solver = if budget <= 0
         (nothing, nothing, strategy.rsvd ? :implicit_rsvd : :exact_svd)
     elseif strategy.rsvd
@@ -659,8 +663,6 @@ function _cbe_naive_directions(strategy::NaiveCBE, factors, room::Int)
     end
     sigmas = exact === nothing ? Float64[] : exact.values
     selected = directions === nothing ? 0 : _cbe_rank(directions)
-    available = min(dim(_cbe_projected_codomain(factors)),
-                    dim(_cbe_projected_domain(factors)))
     info = CBESelectionInfo(:naive, solver, available, selected, selected,
                             exact === nothing ? 0.0 : Float64(norm(exact.S)),
                             _cbe_projected_core_norm(factors),
@@ -671,7 +673,15 @@ end
 
 """Private full-SVD oracle for validating the implicit Naive range finder."""
 function _cbe_naive_exact_oracle(strategy::NaiveCBE, core, room::Int)
-    budget = min(room, strategy.max_add)
+    available = min(dim(codomain(core.M)), dim(domain(core.M)))
+    budget = min(room, strategy.max_add, available)
+    if available == 0
+        info = CBESelectionInfo(:naive, :exact_svd_oracle,
+                                0, 0, 0,
+                                0.0, Float64(norm(core.Θ)),
+                                strategy.enr_atol, 0.0, true)
+        return nothing, info
+    end
     exact = CBEExactLeftSVD(core.M)
     sigmas = exact.values
     directions = budget <= 0 ? nothing :

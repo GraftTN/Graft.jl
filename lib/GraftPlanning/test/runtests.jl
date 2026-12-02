@@ -1,5 +1,5 @@
 using GraftPlanning
-using GraftPlanning.Backend: FermionParity, U1Space, Vect, ⊗, ←, ℂ,
+using GraftPlanning.Backend: FermionParity, U1Space, Vect, dual, ⊗, ←, ℂ,
     norm, ones_tensor
 using Random: Xoshiro, randn
 using Test
@@ -296,6 +296,39 @@ end
     @test static_layout_stats(effective).prepared_slots == (2,)
     @test only(effective.layout.execution_plan.steps).conjB
     @test norm(effective(A) - reference) <= 2e-12 * max(norm(reference), 1)
+end
+
+@testset "GraftPlanning zero-dimensional leg avoids optimaltree infinite loop" begin
+    # Biprojected two-site CBE contraction with a 0-dim complement leg (-1 => 0).
+    spec = ContractionSpec(
+        Vector{Int}[[-1, 1, 3], [1, 2], [-2, 2, 3]],
+        Bool[false, false, false],
+        2,
+        (1, 1),
+        nothing;
+        preferred_slots=[1, 3, 2],
+    )
+    rng = Xoshiro(0x0d1a)
+    A = zeros(ComplexF64, ℂ^0 ← ℂ^1 ⊗ ℂ^2)
+    L = randn(rng, ComplexF64, ℂ^1 ← ℂ^1)
+    B = randn(rng, ComplexF64, ℂ^1 ← dual(ℂ^1) ⊗ dual(ℂ^2))
+    plan = plan_contraction(spec, (A, L, B); optimize=true, scalar_type=ComplexF64)
+    @test plan.strategy != :dense_optimal
+    @test isempty(plan_diagnostics(plan).candidate_failures)
+    out = execute(plan, (A, L, B))
+    @test norm(out) == 0.0
+
+    # Graded zero-dimensional complement space as well.
+    empty_g = Vect[FermionParity]()
+    unit_g = Vect[FermionParity](FermionParity(0) => 1)
+    op_g = Vect[FermionParity](FermionParity(0) => 1, FermionParity(1) => 1)
+    Ag = zeros(ComplexF64, empty_g ← unit_g ⊗ op_g)
+    Lg = randn(rng, ComplexF64, unit_g ← unit_g)
+    Bg = randn(rng, ComplexF64, unit_g ← dual(unit_g) ⊗ dual(op_g))
+    plang = plan_contraction(spec, (Ag, Lg, Bg); optimize=true, sector_aware=true, scalar_type=ComplexF64)
+    @test plang.strategy != :dense_optimal
+    @test isempty(plan_diagnostics(plang).candidate_failures)
+    @test norm(execute(plang, (Ag, Lg, Bg))) == 0.0
 end
 
 @testset "GraftPlanning owner-local load graph" begin
