@@ -20,6 +20,17 @@ isometries even if state weights vanish. Local frozen linear ODEs evolve over
 normalized step time; their exponential action includes `dz` exactly once.
 No proposal reads another proposal's endpoint.
 
+`AugmentedBUG2` is an experimental partially parallel second-order variant
+(Kusch & Sulz `arXiv:2610.11747` Sec. 5.2, adapted with old-frame-retaining
+Phases 1–2). It reuses the Phase-1 basis and Phase-2 co-range passes from
+`ParallelBUG2V2`, then sweeps bottom-up by tree height: equal-height nodes
+solve concurrently under `execution`, while each internal node evolves its
+full augmented core in its children's enlarged (up to `4r`) frames rather than
+forming structured single-new blocks. Prior to Phase-5 truncation, real-time
+evolution under a Hermitian operator preserves both norm and energy up to
+Krylov accuracy; it shares the same fermionic product-state cross-cut lock-in
+boundary as `ParallelBUG2V2`.
+
 Second-order endpoint reconciliation retains the unweighted pre-core. It
 factors residuals with two-pass re-orthogonalization and extracts the new
 coefficient from that residual, not by re-projecting the full endpoint.

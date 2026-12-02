@@ -1,5 +1,8 @@
+"""Order-policy boundary for adaptive basis-update and Galerkin steps."""
+abstract type AbstractBUGOrder end
+
 """Order-policy boundary for fully parallel basis-update and Galerkin steps."""
-abstract type AbstractParallelBUGOrder end
+abstract type AbstractParallelBUGOrder <: AbstractBUGOrder end
 
 """First-order parallel BUG with rank-r proposal equations."""
 struct ParallelBUG1 <: AbstractParallelBUGOrder end
@@ -9,6 +12,17 @@ Experimental, old-frame-retaining second-order parallel BUG Variant 2.
 This policy is not a claim of an unconditional general-tree order theorem.
 """
 struct ParallelBUG2V2 <: AbstractParallelBUGOrder end
+
+"""
+Experimental, old-frame-retaining second-order augmented BUG.
+Reuses Phases 1 and 2 from [`ParallelBUG2V2`](@ref), then sweeps bottom-up by
+tree height so equal-height subtrees evolve concurrently while internal cores
+evolve in their children's enlarged (up to 4r) frames. Prior to Phase-5
+truncation, real-time steps of a Hermitian operator preserve norm and energy up
+to Krylov accuracy. This policy is not a claim of an unconditional general-tree
+order theorem.
+"""
+struct AugmentedBUG2 <: AbstractBUGOrder end
 
 """Local exponential-action solver for the frozen linear BUG proposal ODEs."""
 struct BUGKrylov
@@ -76,8 +90,9 @@ end
                          frame_atol=1e-12, contraction_optimize=true)
 
 The Ceruti–Kusch–Lubich basis-update and Galerkin method family on generic
-trees. Choose [`ParallelBUG1`](@ref) or experimental [`ParallelBUG2V2`](@ref)
-explicitly. [`BUG`](@ref) is the identical literature-facing type binding.
+trees. Choose [`ParallelBUG1`](@ref), experimental [`ParallelBUG2V2`](@ref), or
+experimental [`AugmentedBUG2`](@ref) explicitly. [`BUG`](@ref) is the identical
+literature-facing type binding.
 
 Proposal ODEs read frozen frames; reconciliation and outer truncation operate
 on a staged state. A zero step is a strict no-op, including report identity.
@@ -87,7 +102,7 @@ for complex time. Memory admission uses conservative local dense bounds; it
 does not measure RSS. No hidden noise bootstrap is applied to fermionic product
 states. An instance must not be shared by simultaneous `step!` calls.
 """
-mutable struct BasisUpdateGalerkin{O<:AbstractParallelBUGOrder,
+mutable struct BasisUpdateGalerkin{O<:AbstractBUGOrder,
                                   P<:Parallel.AbstractProposalExecution} <: Evolver
     order::O
     trunc::TruncationScheme
@@ -106,7 +121,7 @@ function BasisUpdateGalerkin(; order::O,
         execution::P=Parallel.SerialProposals(),
         frame_atol::Real=1e-12,
         contraction_optimize::Bool=true) where
-        {O<:AbstractParallelBUGOrder,P<:Parallel.AbstractProposalExecution}
+        {O<:AbstractBUGOrder,P<:Parallel.AbstractProposalExecution}
     isfinite(frame_atol) && frame_atol >= 0 ||
         throw(ArgumentError("frame_atol must be finite and nonnegative"))
     memory_cap_bytes > 0 || throw(ArgumentError("memory_cap_bytes must be positive"))
@@ -174,6 +189,15 @@ function _bug_memory_estimate(ev, state, operator)
     return BUGMemoryEstimate(retained, item_bytes, Int(reconciliation), ev.memory_cap_bytes)
 end
 
+function _bug_proposal_bytes(map::EffectiveMap, base_bytes::Int)
+    plan = map.plan
+    # The task-local pool may retain one allocation per contraction step,
+    # not just the instantaneous planner live peak.
+    workspace = (length(plan.steps) + 1) * plan.peak_elements * plan.scalar_bytes +
+                plan.known_temporary_peak_bytes + plan.known_permutation_peak_bytes
+    return base_bytes + ceil(Int, workspace)
+end
+
 include("bug_algorithm.jl")
 
 function step!(ev::BasisUpdateGalerkin, state::TTNS, operator::TTNO, dz::Number)
@@ -182,37 +206,39 @@ function step!(ev::BasisUpdateGalerkin, state::TTNS, operator::TTNO, dz::Number)
     estimate = _bug_memory_estimate(ev, state, operator)
     snapshot = copy(state)
     move_center!(snapshot, topology(snapshot).root)
-    prepared = _bug_prepare(snapshot, operator, ev.order;
-        frame_atol=ev.frame_atol, memory_cap_bytes=ev.memory_cap_bytes,
-        contraction_optimize=ev.contraction_optimize)
-    proposals = _bug_proposals(prepared)
-    proposal_bytes = map(eachindex(prepared.maps)) do n
-        plan = prepared.maps[n].plan
-        # The task-local pool may retain one allocation per contraction step,
-        # not just the instantaneous planner live peak.
-        workspace = (length(plan.steps) + 1) * plan.peak_elements * plan.scalar_bytes +
-                    plan.known_temporary_peak_bytes + plan.known_permutation_peak_bytes
-        estimate.proposal_bytes[n] + ceil(Int, workspace)
+    if ev.order isa AugmentedBUG2
+        candidate, edges, nodes, outcomes, execution, proposal_bytes, retained =
+            _bug_augmented_candidate(ev, snapshot, operator, dz, estimate)
+        barriers = (:basis, :co_range, :level_proposals, :truncation)
+    else
+        prepared = _bug_prepare(snapshot, operator, ev.order;
+            frame_atol=ev.frame_atol, memory_cap_bytes=ev.memory_cap_bytes,
+            contraction_optimize=ev.contraction_optimize)
+        proposals = _bug_proposals(prepared)
+        proposal_bytes = [_bug_proposal_bytes(prepared.maps[n], estimate.proposal_bytes[n])
+                          for n in eachindex(prepared.maps)]
+        retained = estimate.retained_bytes + Base.summarysize(prepared) +
+                   estimate.reconciliation_bytes
+        execution = Parallel.proposal_foreach(1:nnodes(state), ev.execution;
+            retained_memory_bytes=retained,
+            item_memory_bytes=(i, n) -> proposal_bytes[n],
+            item_id=(i, n) -> nodeid(topology(state), n),
+            memory_cap_bytes=ev.memory_cap_bytes) do n
+            proposals[n] = _bug_proposal(prepared, operator, n, dz, ev.ode)
+        end
+        candidate, edges, nodes = _bug_reconcile(prepared, proposals;
+            frame_atol=ev.frame_atol, memory_cap_bytes=ev.memory_cap_bytes)
+        outcomes = [p.outcome for p in proposals]
+        barriers = (:basis, :co_range, :proposals, :reconciliation)
     end
-    retained = estimate.retained_bytes + Base.summarysize(prepared) +
-               estimate.reconciliation_bytes
-    execution = Parallel.proposal_foreach(1:nnodes(state), ev.execution;
-        retained_memory_bytes=retained,
-        item_memory_bytes=(i, n) -> proposal_bytes[n],
-        item_id=(i, n) -> nodeid(topology(state), n),
-        memory_cap_bytes=ev.memory_cap_bytes) do n
-        proposals[n] = _bug_proposal(prepared, operator, n, dz, ev.ode)
-    end
-    candidate, edges, nodes = _bug_reconcile(prepared, proposals;
-        frame_atol=ev.frame_atol, memory_cap_bytes=ev.memory_cap_bytes)
     truncation = bug_truncate!(candidate, ev.trunc)
     check_arrows(candidate)
     isfinite(norm(candidate)) || throw(DomainError(norm(candidate), "nonfinite BUG state"))
     report = BUGStepReport(ev.order, dz, true, edges, nodes,
-        [p.outcome for p in proposals], execution, truncation,
+        outcomes, execution, truncation,
         BUGMemoryEstimate(retained, proposal_bytes,
                           estimate.reconciliation_bytes, ev.memory_cap_bytes),
-        (:basis, :co_range, :proposals, :reconciliation), 0,
+        barriers, 0,
         nothing, nothing, nothing)
     copyto!(state.tensors, candidate.tensors)
     state.center = center(candidate)

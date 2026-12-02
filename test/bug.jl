@@ -21,6 +21,7 @@ end
 module BUGEvolutionChecks
 include("../lib/GraftEvolution/test/bug.jl")
 include("../lib/GraftEvolution/test/bug_tree_oracle.jl")
+include("../lib/GraftEvolution/test/bug_augmented.jl")
 end
 
 include("bug_facade.jl")
