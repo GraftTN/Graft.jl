@@ -27,6 +27,7 @@ using ..Backend
 using ..Trees
 using ..Networks
 using ..Contractions
+import ..Parallel
 using ..Parallel: AbstractDistributedContext, distributed_broadcast!,
     distributed_exponentiate
 
@@ -36,7 +37,10 @@ export Evolver, step!, evolve!, CorrelatorSeries, correlator, correlator_series,
     PredictorLegacyCBE, NaiveCBE, LGVDCBE, CBESelectionInfo, LGVDCBEInfo,
     GlobalKrylov, DirectKrylovBootstrap, DirectKrylovInfo,
     TDVP1_GSE, GSEInfo, GlobalSubspaceEdgeInfo,
-    GlobalSubspaceExpansionInfo, gse_enrich!, TDVP1_LSE, TEBD, BUG, FixedBUG,
+    GlobalSubspaceExpansionInfo, gse_enrich!, TDVP1_LSE, TEBD,
+    BasisUpdateGalerkin, BUG, FixedBUG, AbstractParallelBUGOrder,
+    ParallelBUG1, ParallelBUG2V2, BUGKrylov, BUGStepReport, BUGODEOutcome,
+    BUGSolverFailure, BUGMemoryEstimate,
     ImplicitLogScheme, LogBackwardEuler, LogTrapezoid,
     LogGaussLegendre, ImplicitLogTime, logarithmic_time_grid, linsolve!,
     ResidualDrivenExpansion, LinearResidualReport,
@@ -215,12 +219,7 @@ include("subspace_expansion.jl")
 """Tree-edge TEBD. TODO(M1+ TEBD milestone) — no step! methods yet."""
 struct TEBD <: Evolver end
 
-# TODO(M1+ BUG milestone): rank-adaptive Basis-Update & Galerkin (PyTreeNet
-# specialty: time_evolution/bug.py, fixed_bug.py). GSE/LSE provide the current
-# forwarded subspace-expansion surface; BUG remains a separate rank-adaptive
-# integrator milestone.
-"""Rank-adaptive Basis-Update & Galerkin. TODO(M1+ BUG milestone) — no step! methods yet."""
-struct BUG <: Evolver end
+include("bug.jl")
 """Fixed-rank BUG. TODO(M1+ BUG milestone) — no step! methods yet."""
 struct FixedBUG <: Evolver end
 
