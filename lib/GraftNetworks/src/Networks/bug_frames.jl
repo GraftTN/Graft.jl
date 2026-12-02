@@ -288,11 +288,28 @@ struct BUGTruncationReport{Q,R<:Real}
     discarded_bound::R
 end
 
+function _bug_edge_needs_squeeze(A::AbstractTensorMap, k::Int)
+    cod = codomain(A)
+    dom = domain(A)
+    S = spacetype(A)
+    other_factors = (
+        (cod[j] for j in 1:length(cod) if j != k)...,
+        (dual(dom[j]) for j in 1:length(dom))...,
+    )
+    other_fused = isempty(other_factors) ? oneunit(S) : fuse(ProductSpace{S}(other_factors))
+    leg_dom = dual(cod[k])
+    return any(q -> dim(other_fused, q) < dim(leg_dom, q), sectors(leg_dom))
+end
+
 """
     bug_truncate!(ψ, policy)
 
 Compress a staged, root-centered state with the normal root-to-leaf SVD
-sweep, then restore its root center. The caller commits only after success.
+sweep, then restore its root center. After truncating all children of a node,
+any earlier sibling whose declared rank now exceeds its narrowed complementary
+space (for example on physical-less branching nodes) is losslessly squeezed via
+exact thin QR so the returned TTNS satisfies BUG co-range sufficiency on every
+edge. The caller commits only after success.
 """
 function bug_truncate!(ψ::TTNS, policy::TruncationScheme)
     t = topology(ψ)
@@ -301,6 +318,47 @@ function bug_truncate!(ψ::TTNS, policy::TruncationScheme)
     Q = sectortype(spacetype(ψ))
     R = real(eltype(ψ))
     reports = BUGTruncationEdge{Q,R}[]
+    report_index = zeros(Int, nnodes(t))
+
+    function update_report_rank!(m::Int)
+        idx = report_index[m]
+        idx == 0 && return nothing
+        edge = reports[idx]
+        after_rank = dim(virtualspace(ψ, m))
+        if after_rank != edge.retained_rank
+            reports[idx] = BUGTruncationEdge(
+                m, edge.before_rank, after_rank, edge.tails,
+                edge.discarded_norm,
+                edge.disposition == :none ? :structural : edge.disposition)
+        end
+        return nothing
+    end
+
+    function squeeze!(n::Int)
+        changed = true
+        while changed
+            changed = false
+            for (slot, m) in enumerate(t.children[n])
+                _bug_edge_needs_squeeze(ψ.tensors[n], slot) || continue
+                changed = true
+                _move_center_edge!(ψ, m, nothing)
+                rank_after_down = dim(virtualspace(ψ, m))
+                update_report_rank!(m)
+                squeeze!(m)
+                _move_center_edge!(ψ, n, nothing)
+                update_report_rank!(m)
+                if dim(virtualspace(ψ, m)) < rank_after_down &&
+                        any(s -> _bug_edge_needs_squeeze(ψ.tensors[m], s), 1:nchildren(t, m))
+                    _move_center_edge!(ψ, m, nothing)
+                    squeeze!(m)
+                    _move_center_edge!(ψ, n, nothing)
+                    update_report_rank!(m)
+                end
+            end
+        end
+        return nothing
+    end
+
     function descend!(n::Int)
         for (slot, m) in enumerate(t.children[n])
             before_rank = dim(virtualspace(ψ, m))
@@ -309,6 +367,7 @@ function bug_truncate!(ψ::TTNS, policy::TruncationScheme)
             ψ.tensors[m] = ψ.tensors[m] * pivotal_link(transpose(link))
             ψ.center = m
             index = length(reports) + 1
+            report_index[m] = index
             retained_rank = dim(virtualspace(ψ, m))
             disposition = result.disposition == :none && retained_rank < before_rank ?
                 :structural : result.disposition
@@ -317,14 +376,9 @@ function bug_truncate!(ψ::TTNS, policy::TruncationScheme)
                 R(result.discarded_norm), disposition))
             descend!(m)
             _move_center_edge!(ψ, n, nothing)
-            after_rank = dim(virtualspace(ψ, m))
-            if after_rank != reports[index].retained_rank
-                reports[index] = BUGTruncationEdge(
-                    m, before_rank, after_rank, result.tails,
-                    R(result.discarded_norm),
-                    result.disposition == :none ? :structural : result.disposition)
-            end
+            update_report_rank!(m)
         end
+        squeeze!(n)
         return nothing
     end
     descend!(t.root)

@@ -1,8 +1,9 @@
 import GraftEvolution
-using GraftEvolution: BUG, BasisUpdateGalerkin, BUGKrylov, BUGSolverFailure,
+using GraftEvolution: AugmentedBUG2, BUG, BasisUpdateGalerkin, BUGKrylov, BUGSolverFailure,
     ParallelBUG1, ParallelBUG2V2, step!
 using GraftFoundation: FermionParity, TensorMap, TreeTopology, TruncationScheme,
-    U1Irrep, Vect, blocks, dim, domain, dual, id, sectors, ⊗, ⊠, ←, ℂ
+    U1Irrep, Vect, binary_topology, blocks, dim, domain, dual, id, isleaf, nnodes, nodeid,
+    sectors, ⊗, ⊠, ←, ℂ
 using GraftNetworks: TTNS, apply, center, check_arrows, move_center!, virtualspace
 using GraftSymbolic: OpSum, SiteOp, Term, spin_ops
 using GraftTTNOBuild: ttno_from_opsum
@@ -237,5 +238,39 @@ end
         @test norm(categorical_coordinates(resolved) - reference) <= _BUG_NUMERICAL_ATOL
         @test check_arrows(resolved) && collect(sectors(domain(resolved[topo.root])[1])) == [occupied]
         _bug_test_report_ranks(ev.last_report, resolved)
+    end
+end
+
+@testset "BUG multi-step truncation stability on leaves-only binary TFIM" begin
+    # Regression for sibling-rank truncation leaving r(child_1) > r(child_2) on
+    # physical-less branching nodes (previously threw ArgumentError in _bug_old_coranges).
+    t = binary_topology(3)
+    spin = spin_ops()
+    sites = [nodeid(t, n) for n in 1:nnodes(t) if isleaf(t, n)]
+    phys = Dict(s => spin.P for s in sites)
+    terms = OpSum()
+    for s in sites
+        terms += Term(-1.0, SiteOp(s, :X, spin.X))
+    end
+    for k in 1:(length(sites) - 1)
+        terms += Term(-1.0, SiteOp(sites[k], :Z, spin.Z), SiteOp(sites[k + 1], :Z, spin.Z))
+    end
+    H = ttno_from_opsum(terms, t, phys; hermitian=true)
+    psi0 = product_ttns(ComplexF64, t, Dict(s => ComplexF64[1, 0] for s in sites))
+
+    for (order, dt, nsteps) in ((ParallelBUG1(), 0.1, 10),
+                                (ParallelBUG2V2(), 0.05, 10),
+                                (AugmentedBUG2(), 0.05, 6))
+        psi = copy(psi0)
+        ts = TruncationScheme(maxdim=16, discarded_weight=0.1 * dt^3)
+        ev = _bug_test_evolver(order; trunc=ts,
+                               ode=BUGKrylov(krylovdim=30, tol=1e-12, maxiter=100, eager=true))
+        for _ in 1:nsteps
+            step!(ev, psi, H, -im * dt)
+        end
+        @test check_arrows(psi) && center(psi) == t.root
+        @test isfinite(norm(psi[t.root]))
+        @test maximum(dim(virtualspace(psi, n)) for n in 1:nnodes(t) if t.parent[n] != 0) >= 2
+        _bug_test_report_ranks(ev.last_report, psi)
     end
 end
