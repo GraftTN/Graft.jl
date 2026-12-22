@@ -2,11 +2,12 @@ module TreeZipTests
 
 using Test
 using Random: Xoshiro, randn
-using GraftFoundation: TensorMap, TreeTopology, TruncationScheme, absorb_on_leg,
-    childslot, dim, dual, flip, id, mps_topology, nodeindex, norm, numind, ⊗, ←, ℂ
+using GraftFoundation: FermionParity, TensorMap, TreeTopology, TruncationScheme,
+    absorb_on_leg, childslot, dim, dual, flip, id, isdual, mps_topology, nodeindex,
+    norm, numind, ⊗, ←, ℂ
 using GraftNetworks: TTNS, TTNO, ZipOperator, ZipMemoryError, center, check_arrows,
     move_center!, virtualspace, zip_compress
-using GraftContractions: zip_exterior_metrics
+using GraftContractions: EnvCache, build_env, zip_exterior_metrics
 using GraftSymbolic: OpSum, SiteOp, Term, fermion_ops_z2, spin_ops
 using GraftTestUtils: categorical_coordinates, product_ttns, random_ttns, to_dense
 using GraftTTNOBuild: ttno_from_opsum
@@ -27,7 +28,7 @@ function dense_fixture(T, topo, sites)
     state = random_ttns(Xoshiro(113), T, topo, phys, ℂ^2)
     other = random_ttns(Xoshiro(127), T, topo, phys, ℂ^2)
     operator = shifted_flip_operator(T, topo, sites)
-    return (; state, other, operator)
+    return (; state, other, operator, matrix=to_dense(operator))
 end
 
 chain_fixture(T) = dense_fixture(T, mps_topology(3), (:site1, :site2, :site3))
@@ -50,6 +51,44 @@ function flip_edge!(network, child)
     return network
 end
 
+# Match categorical_coordinates' site order. Graded to_dense(TTNO) uses
+# apply, so it cannot independently validate a change of operator gauge.
+function fermion_basis(T, topo, phys)
+    return [product_ttns(T, topo, phys,
+        Dict(site => FermionParity((bits >> (i - 1)) & 1) for (i, site) in enumerate(topo.ids)))
+        for bits in 0:(2^length(topo.ids) - 1)]
+end
+
+function sandwich_matrix(H, basis)
+    t = H.topo
+    return [virtualspace(bra, t.root) == virtualspace(ket, t.root) ?
+            build_env(EnvCache(t), ket, H, bra, t.root, 0) : zero(eltype(H))
+            for bra in basis, ket in basis]
+end
+
+function hopping_fixture(T)
+    t = mps_topology(2)
+    f = fermion_ops_z2(; elt=T)
+    phys = Dict(site => f.P for site in t.ids)
+    terms = OpSum() + Term(1.0, SiteOp(:site1, :Cd, f.Cd), SiteOp(:site2, :C, f.C))
+    H = ttno_from_opsum(terms, t, phys; elt=T, hermitian=false)
+    return H, fermion_basis(T, t, phys)
+end
+
+function check_operator_gauge(T)
+    H, basis = hopping_fixture(T)
+    reference = sandwich_matrix(H, basis)
+    child = only(H.topo.children[H.topo.root])
+    flip_edge!(H, child)
+    before = copy.(H.tensors)
+    @test norm(reference) > ZIP_TOL
+    @test norm(sandwich_matrix(H, basis) - reference) <= ZIP_TOL
+    prepared = ZipOperator(H; memory_cap_bytes=ZIP_MEMORY_CAP)
+    @test isdual(virtualspace(H, child)) && H.tensors == before
+    @test !isdual(virtualspace(prepared.operator, child))
+    @test norm(sandwich_matrix(prepared.operator, basis) - reference) <= ZIP_TOL
+end
+
 function graded_comb_fixture(T)
     topo = TreeTopology(:a, [:a => :b, :a => :c, :b => :d])
     fermion = fermion_ops_z2(; elt=T)
@@ -60,6 +99,7 @@ function graded_comb_fixture(T)
         Term(-0.7, SiteOp(:a, :Cd, fermion.Cd), SiteOp(:d, :C, fermion.C)) +
         Term(-0.7, SiteOp(:a, :C, fermion.C), SiteOp(:d, :Cd, fermion.Cd))
     operator = ttno_from_opsum(terms, topo, phys; elt=T, hermitian=true)
+    matrix = sandwich_matrix(operator, fermion_basis(T, topo, phys))
     state = random_ttns(Xoshiro(131), T, topo, phys, P)
     other = random_ttns(Xoshiro(137), T, topo, phys, P)
     # The :d cut carries odd operator channels as well as odd state channels.
@@ -67,7 +107,7 @@ function graded_comb_fixture(T)
     flip_edge!(operator, child)
     flip_edge!(state, child)
     flip_edge!(other, child)
-    return (; state, other, operator)
+    return (; state, other, operator, matrix)
 end
 
 function schmidt_fixture(T; swapped=false)
@@ -101,16 +141,15 @@ function check_unclipped(T)
                             ("junction", junction_fixture),
                             ("graded comb", graded_comb_fixture))
         @testset "$name" begin
-            (; state, other, operator) = fixture(T)
+            (; state, other, operator, matrix) = fixture(T)
             x = categorical_coordinates(state)
             y = categorical_coordinates(other)
-            H = to_dense(operator)
             prepared = ZipOperator(operator; memory_cap_bytes=ZIP_MEMORY_CAP)
             α, β = T <: Real ? (3.0, -0.35) : (3.0 + 0.7im, -0.35 + 0.2im)
             # Cancel the identity part of Hx, and cancel a whole source in the plain sum.
             action_sources = ((α, prepared, state), (-2α, nothing, state), (β, nothing, other))
             state_sources = ((α, nothing, state), (-α, nothing, copy(state)), (β, nothing, other))
-            cases = (("operator and states", action_sources, α * (H * x - 2x) + β * y),
+            cases = (("operator and states", action_sources, α * (matrix * x - 2x) + β * y),
                      ("states only", state_sources, β * y))
             for (label, sources, target) in cases
                 @testset "$label" begin
@@ -157,10 +196,10 @@ function check_projected_residual(T)
 end
 
 function check_clipped_action(T)
-    (; state, other, operator) = graded_comb_fixture(T)
+    (; state, other, operator, matrix) = graded_comb_fixture(T)
     op = ZipOperator(operator; memory_cap_bytes=ZIP_MEMORY_CAP)
     β = T <: Real ? T(-0.6) : T(-0.6 + 0.4im)
-    target = to_dense(operator) * categorical_coordinates(state) +
+    target = matrix * categorical_coordinates(state) +
              β * categorical_coordinates(other)
     out, r = zip_compress(((β, nothing, other), (one(T), op, state));
         metrics=zip_exterior_metrics, zip_maxdim=1, trunc=TruncationScheme(maxdim=1),
@@ -328,6 +367,7 @@ end
 end
 
 @testset "Tree zip ($T)" for T in (Float64, ComplexF64)
+    @testset "Dual operator bond preserves direct sandwiches" check_operator_gauge(T)
     @testset "Lossless diagnostics across seeds" check_lossless(T)
     @testset "Unclipped sums" begin
         check_unclipped(T)
