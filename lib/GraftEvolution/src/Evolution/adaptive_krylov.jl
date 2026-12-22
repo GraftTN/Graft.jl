@@ -118,18 +118,18 @@ function _agk_extend!(ev, p, basis, op)
     return status, report
 end
 
-function _agk_action_gram(basis, H, cap::Int)
+function _agk_action_gram(basis, op::ZipOperator, cap::Int)
     k = length(basis)
     T = eltype(first(basis))
+    t = topology(first(basis))
     bytes = BigInt(k)^2 * sizeof(T)
-    bytes < cap || throw(ZipMemoryError(
-        nodeid(topology(H), topology(H).root), :action_gram, bytes, cap))
+    bytes <= cap || throw(ZipMemoryError(
+        nodeid(t, t.root), :action_gram, bytes, cap))
     C = zeros(T, k, k)
     budget = cap - Int(bytes)
     for j in 1:k
         _agk_column!(C, view(basis, 1:j), true) do left, right
-            Contractions._fit_double_overlap(left, H, right, H;
-                                              memory_cap_bytes=budget)
+            Contractions.action_overlap(left, op, right; memory_cap_bytes=budget)
         end
     end
     return C
@@ -176,8 +176,9 @@ function _agk_evaluate(ev::AdaptiveGlobalKrylov, psi::TTNS, H::TTNO,
     seed = move_center!(copy(psi), root)
     update_tensor!(seed, root, seed[root] / beta)
     basis = [seed]
-    op = ev.krylovdim == 1 ? nothing :
-        ZipOperator(H; memory_cap_bytes=ev.memory_cap_bytes)
+    # Use one operator gauge for the sandwich, zip and double layer. In
+    # particular the QR absorbs the pivotal link of a dual operator bond.
+    op = ZipOperator(H; memory_cap_bytes=ev.memory_cap_bytes)
     T = eltype(psi)
     p = _AGKProjection(T, ev.krylovdim)
     values = Vector{_AGKExponential{T,real(T)}}(undef, length(times))
@@ -190,7 +191,7 @@ function _agk_evaluate(ev::AdaptiveGlobalKrylov, psi::TTNS, H::TTNO,
     while !isempty(active)
         j = length(basis)
         count += _agk_column!(p.A, basis, ishermitian(H)) do left, right
-            build_env(EnvCache(topology(right)), right, H, left, root, 0)
+            build_env(EnvCache(topology(right)), right, op.operator, left, root, 0)
         end
         push!(sandwiches, count)
         _, reduced = _agk_reduced(p, j)
@@ -211,12 +212,12 @@ function _agk_evaluate(ev::AdaptiveGlobalKrylov, psi::TTNS, H::TTNO,
         push!(directions, report)
     end
     C = ev.defect_memory_cap_bytes === nothing ? nothing :
-        _agk_action_gram(basis, H, ev.defect_memory_cap_bytes)
+        _agk_action_gram(basis, op, ev.defect_memory_cap_bytes)
     return map(eachindex(times)) do i
         iszero(times[i]) && return copy(psi), nothing
         _agk_assemble(ev, p, basis, beta, values[i], deltas[i], statuses[i],
                       directions, breakdown, sandwiches,
-                      op === nothing ? 0 : op.storage_bytes, C)
+                      op.storage_bytes, C)
     end
 end
 

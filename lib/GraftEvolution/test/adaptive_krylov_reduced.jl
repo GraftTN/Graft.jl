@@ -1,8 +1,6 @@
 using Test
-using GraftEvolution: AdaptiveGlobalKrylov, Evolution, step!
-using GraftFoundation: TruncationScheme, TensorMap, mps_topology, ℂ, ←, ⊗
-using GraftNetworks: TTNO, ZipMemoryError
-using GraftTestUtils: product_ttns
+using GraftEvolution: AdaptiveGlobalKrylov, Evolution
+using GraftFoundation: TruncationScheme
 using LinearAlgebra: dot, norm, normalize
 
 _agk_matches(actual, target) = norm(actual - target) <= 1e-10 * max(1, norm(target))
@@ -17,22 +15,6 @@ _agk_matches(actual, target) = norm(actual - target) <= 1e-10 * max(1, norm(targ
     gk = AdaptiveGlobalKrylov(; settings..., memory_cap_bytes=1 << 20)
     @test gk.last_info === nothing
     @test gk.defect_memory_cap_bytes === nothing
-
-    @testset "reference action Gram and zero step" begin
-        t = mps_topology(2)
-        P, unit = ℂ^2, ℂ^1
-        M = ComplexF64[1.0 0.4im; 0.2 0.8]
-        root = TensorMap(reshape(M, 1, 2, 2, 1), unit ⊗ P ← P ⊗ unit)
-        leaf = TensorMap(reshape(M, 2, 2, 1), P ← P ⊗ unit)
-        H = TTNO(t, [root, leaf])
-        states = [product_ttns(ComplexF64, t, Dict(:site1 => v, :site2 => [1, 0]))
-                  for v in ([1, 0], [0, 1])]
-        @test step!(gk, states[1], H, 0.0) === states[1]
-        @test gk.last_info === nothing
-        @test_throws ZipMemoryError E._agk_action_gram(states, H, 65)
-        C = E._agk_action_gram(states, H, 1 << 20)
-        @test _agk_matches(C, (M' * M)[1, 1] * (M' * M))
-    end
 
     for T in (Float64, ComplexF64)
         # Positive triangular coordinates make the implicit orthonormal

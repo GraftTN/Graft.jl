@@ -163,6 +163,7 @@ include("exponential_search.jl")
 include("metts.jl")
 include("p4_pp_lbo_thermal.jl")
 include("direct_krylov_bootstrap.jl")
+include("adaptive_krylov.jl")
 
 @graft_testset "Parallel helpers" begin
     out = zeros(Int, 8)

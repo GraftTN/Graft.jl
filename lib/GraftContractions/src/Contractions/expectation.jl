@@ -23,6 +23,27 @@ function inner(φ::TTNS, ψ::TTNS;
 end
 
 """
+Direct ⟨H bra | H ket⟩ using the zip's prepared gauge and budgeted double layer, including
+the Euclidean twist on dual physical legs. Unlike exterior construction
+only the upward pass is needed, so release child messages after each node.
+"""
+function action_overlap(bra::TTNS, op::ZipOperator, ket::TTNS; memory_cap_bytes::Int)
+    t = topology(ket)
+    cache = _FitDoubleCache(t, op.operator, op.operator)
+    messages = _ZipMessages(; cap=memory_cap_bytes)
+    for n in postorder(t)
+        parent = t.parent[n]
+        value = _zip_pair_node!(messages, cache, bra, ket, n, parent)
+        parent == 0 && return value
+        for child in t.children[n]
+            messages.sibling -= Int(Networks._zip_bytes(pop!(cache.envs, (child, n))))
+        end
+        cache.envs[(n, parent)] = value
+        messages.sibling += Int(Networks._zip_bytes(value))
+    end
+end
+
+"""
     expect(ψ, H::TTNO; cache=EnvCache(ψ.topo)) -> ⟨ψ|H|ψ⟩
 
 Raw (unnormalized) sandwich expectation value. Pass a warm `EnvCache` to reuse
