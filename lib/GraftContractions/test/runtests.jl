@@ -301,3 +301,6 @@ end
 end
 
 include("local_expectation.jl")
+include("tree_zip.jl")
+include("zip_interior.jl")
+include("zip_scaled_operator.jl")

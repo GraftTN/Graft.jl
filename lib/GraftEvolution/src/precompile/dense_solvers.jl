@@ -63,7 +63,9 @@ PrecompileTools.@compile_workload begin
         )
         Evolution.step!(
             Evolution.TDVP1_GSE(
-                ancillary_shift=0.01, order=1, trunc=truncation, max_add=1,
+                ancillary_shift=0.01, zip_maxdim=4,
+                memory_cap_bytes=2^20, ancillary_trunc=truncation,
+                order=1, trunc=truncation, max_add=1,
                 krylovdim=4, tol=1e-8, verbose=false,
             ),
             copy(state), operator, -0.01im,

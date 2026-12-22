@@ -900,9 +900,9 @@ end
     @test TDVP2().contraction_sector_aware
     @test TDVP1_CBE().verbose
     @test !TDVP1_CBE().threaded_channels
-    @test TDVP1_GSE(ancillary_shift=0.01).verbose
-    @test TDVP1_GSE(ancillary_shift=0.01).optimize
-    @test !TDVP1_GSE(ancillary_shift=0.01).threaded_channels
+    gse = TDVP1_GSE(ancillary_shift=0.01, zip_maxdim=100, memory_cap_bytes=2^20)
+    @test gse.verbose
+    @test !gse.threaded_channels
     @test TDVP1_LSE().verbose
 
     topo = star_topology(3, 2)
@@ -1026,7 +1026,9 @@ end
     dz = -0.02im
     vex = exact_evolve(Hd, v0, dz)
 
-    for ev in (TDVP1_GSE(ancillary_shift=0.05, order=2,
+    zip = (; zip_maxdim=8, ancillary_trunc=TruncationScheme(maxdim=8),
+           memory_cap_bytes=2^24)
+    for ev in (TDVP1_GSE(; ancillary_shift=0.05, zip..., order=2,
                         trunc=TruncationScheme(maxdim=4, atol=1e-12),
                         max_add=3, krylovdim=8, tol=1e-10,
                         verbose=TEST_VERBOSE),
@@ -1041,7 +1043,8 @@ end
     end
 
     ψr = random_ttns(RNG, Float64, topo, phys, ℂ^1)
-    @test_throws ArgumentError step!(TDVP1_GSE(ancillary_shift=0.05), ψr, O, dz)
+    @test_throws ArgumentError step!(
+        TDVP1_GSE(; ancillary_shift=0.05, zip...), ψr, O, dz)
 end
 
 @graft_testset "imaginary time (complex-step contract §5b)" begin
