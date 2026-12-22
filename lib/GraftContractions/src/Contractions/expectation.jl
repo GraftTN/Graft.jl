@@ -39,42 +39,19 @@ function expect(ψ::TTNS, H::TTNO; cache::EnvCache=EnvCache(ψ.topo))
     end
 end
 
-function _local_expect_spec(ψ::TTNS, op::AbstractTensorMap, n::Int)
-    A = ψ.tensors[n]
-    p = physleg(ψ, n)
-    N = numind(A)
-    aidx = collect(1:N); aidx[p] = N + 1          # ket phys ↔ op P_in
-    bidx = collect(1:N); bidx[p] = N + 2          # bra phys ↔ op P_out
-    spec = ContractionSpec(Vector{Int}[aidx, [N + 2, N + 1], bidx],
-                           Bool[false, false, true], 0, (0, 0), nothing;
-                           preferred_slots=[1, 3, 2])
-    return spec, (A, op, A)
-end
-
-"""Retained private ncon reference for local-expectation A/B tests."""
-function _local_expect_ncon_reference(ψ::TTNS, op::AbstractTensorMap, n::Int)
-    A = ψ.tensors[n]
-    p = physleg(ψ, n)
-    N = numind(A)
-    aidx = collect(1:N); aidx[p] = N + 1
-    bidx = collect(1:N); bidx[p] = N + 2
-    val = ncon([A, op, A], [aidx, [N + 2, N + 1], bidx],
-               [false, false, true])
-    return val / dot(A, A)
-end
-
 """
     expect(ψ, op, site::Symbol; cache=EnvCache(ψ.topo)) -> ⟨ψ|op_site|ψ⟩ / ⟨ψ|ψ⟩
 
 Local single-site expectation value (`op :: P ← P`). Works on a gauge-moved
-copy; normalized by construction.
+copy; normalized by construction. The value is the Hilbert-space inner product
+of the center tensor with its image under `op`. Closing the legs by a plain
+contraction instead would add a fermionic supertrace sign when the root charge
+is odd. No environment enters, so `cache` is accepted but left untouched.
 """
 function expect(ψ::TTNS, op::AbstractTensorMap, site::Symbol;
                 cache::EnvCache=EnvCache(ψ.topo))
     n = nodeindex(ψ.topo, site)
     ϕ = ψ.center == n ? ψ : move_center!(copy(ψ), n)
-    spec, operands = _local_expect_spec(ϕ, op, n)
-    val = _planned_execute!(cache, :local_ket_op_bra, spec, operands,
-                            scalartype(operands[1]))
-    return val / dot(operands[1], operands[1])
+    A = ϕ.tensors[n]
+    return dot(A, absorb_on_leg(A, op, physleg(ϕ, n))) / dot(A, A)
 end

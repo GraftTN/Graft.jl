@@ -7,7 +7,7 @@ using Random
 using LinearAlgebra
 using Graft
 using GraftTestUtils: random_ttns, to_dense
-using Graft.Backend: ℂ, ⊗, ←, U1Space, norm, numout, numin
+using Graft.Backend: ℂ, ⊗, ←, U1Space, norm, numind, numout, numin
 using Graft.Contractions: env!
 
 isdefined(@__MODULE__, Symbol("@graft_testset")) || include("test_harness.jl")
@@ -449,7 +449,12 @@ end
     move_center!(ψ, root; cache=cexpect)
     e_root = expect(ψ, O; cache=cexpect)
     local_root = expect(ψ, S.Z, nodeid(topo, root); cache=cexpect)
-    local_ref = Graft.Contractions._local_expect_ncon_reference(ψ, S.Z, root)
+    A = ψ.tensors[root]
+    N = numind(A)
+    ket_legs = [1:(N - 2); N + 1; N]
+    bra_legs = [1:(N - 2); N + 2; N]
+    local_ref = Graft.Backend.ncon([A, S.Z, A], [ket_legs, [N + 2, N + 1], bra_legs],
+                                   [false, false, true]) / dot(A, A)
     @test local_root ≈ local_ref rtol=1e-12 atol=1e-12
     move_center!(ψ, child; cache=cexpect)
     e_child = expect(ψ, O; cache=cexpect)

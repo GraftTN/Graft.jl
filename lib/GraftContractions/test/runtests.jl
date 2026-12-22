@@ -299,3 +299,5 @@ end
     @test env_cache_stats(capped).high_water_bytes == 0
     assert_incremental_env_payload(capped)
 end
+
+include("local_expectation.jl")
