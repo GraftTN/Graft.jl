@@ -6,7 +6,8 @@ Ranks describe the installed bond. Of the `rank_tentative` selected directions,
 cannot hold them, and `reselection_loss` because the installed frame, which
 points to the promised center, had no direction left for them.
 `arbitrary_completions` counts zero-weight columns of the input rank that the
-ancillaries could not determine. `selection_error` is the distance of the
+ancillaries could not determine, and state columns kept although their weight is
+within roundoff of a large state norm. `selection_error` is the distance of the
 ancillaries' parts along the directions selected here from the installed
 manifold, as a 2-norm over all ancillaries; it can be nonzero without any rank
 loss, when another direction took the place. `selected_from` is the end (`:child` or

@@ -24,9 +24,9 @@ independently of `target`:
 
 With state basis `B` at the selecting end, the leading left singular vectors of
 `(1 - B B')[F_1 ... F_p]` are appended, limited by `max_add` and the room below
-`trunc.maxdim`. All state content above roundoff of the state norm, and columns
-lying in frames that the input gauge defines, count as `B`; no larger weight is
-ever dropped. The remaining declared rank is filled from the ancillaries first
+`trunc.maxdim`. All state content, and columns lying in frames that the input
+gauge defines, count as `B`; a state column is replaced only if its weight is both
+roundoff of the state norm and below 1e-13. The remaining declared rank is filled from the ancillaries first
 and does not count toward `max_add`. `Networks._gse_resolution` states the one
 rule by which roundoff is recognized.
 
@@ -36,11 +36,15 @@ installed. A frame at the selecting end keeps the selected directions,
 re-expressed in the installed neighbouring bonds, weakest dropped first. A frame
 at the opposite end must serve several selections at once: the directions paired
 with those selected on its own edge, and those needed by the selections on the
-edges next to it. They compete by weight within each sector; what the
-ancillaries pair with old state directions only comes afterwards. Selections
-whose rank does not survive have no say: ranks for which no direction is left
-are given up, and all frames are then chosen again. The rank of the input is
-never reduced: an input whose own bonds do not fit raises an `ArgumentError`.
+edges next to it. Nodes without a physical leg that join just two bonds do not
+separate edges here, since both bonds are the same cut of the physical sites.
+They compete by weight within each sector; what the ancillaries pair with old
+state directions only comes afterwards. A selection on an edge farther away does
+not compete: it can be displaced, which its `selection_error` shows, and the
+result is not claimed to be the best one of its rank. Selections whose rank does
+not survive have no say: ranks for which no direction is left are given up, and
+all frames are then chosen again. The rank of the input is never reduced: an
+input whose own bonds do not fit raises an `ArgumentError`.
 
 `memory_cap_bytes` bounds the planned payload of the sweep, see
 [`GSEMemoryEstimate`](@ref). The plan uses only bond spaces; a larger one raises
@@ -56,7 +60,9 @@ report describes the installed result:
   the installed end had no direction for them, so that
   `rank_tentative - rank_after = capacity_loss + reselection_loss`;
   `arbitrary_completions`, zero-weight columns of the input rank for which the
-  ancillaries offered no direction and an arbitrary one was used;
+  ancillaries offered no direction and an arbitrary one was used, plus state
+  columns kept although their weight is within roundoff of a large state norm,
+  so that their direction may be arbitrary;
   `selection_error`, the distance of the ancillaries' parts along the
   directions selected here (`rank_tentative`) from the installed manifold, as a
   2-norm over all ancillaries. It covers every cause at every node: a rank given
@@ -386,9 +392,9 @@ function _gse_plan_memory(
                 fill(provisional[child], several)...)))))
         end
         # Residuals and the factorization itself, and one candidate list for each
-        # edge at either end of the current one.
-        lists = length(_gse_neighbours(t, n)) +
-            maximum(m -> length(_gse_neighbours(t, m)), _gse_neighbours(t, n); init=0)
+        # edge competing with the current one.
+        lists = maximum(m -> length(_gse_competing_edges(psi, n, m)),
+                        _gse_neighbours(t, n); init=0)
         workspace = max(workspace, (12 + lists) * maximum(panels))
     end
     peak = copies + joint_bytes + selection + installation + workspace
@@ -416,7 +422,7 @@ end
 """
     _gse_resolution(scale)
 
-The single rule for telling content from roundoff: `16 eps * scale`, where
+The rule for telling content from roundoff: `16 eps * scale`, where
 `scale` is the norm of the *whole* tensor before anything was projected out or
 cancelled. For every weighted tensor this is the norm of the state or ancillary
 it belongs to; for the isometric subtree frames of `_gse_joint_frames`, which
@@ -433,14 +439,33 @@ carry no weights, it is the norm of the frame. Each vector has its own scale.
   remains of it outside a basis; never individual columns, which mix under a
   change of the bond basis.
 - *What it can drop.* Only parts below `16 eps` (3.6e-15 in double precision) of
-  their own vector, the size of the errors that gauge changes make anyway. A
-  Schmidt value 1e-11 next to 1000 is 1e-14 of the norm, above the threshold, and
-  is kept. A large ancillary cannot hide a small one, since scales are not shared.
+  their own vector, the size of the errors that gauge changes make anyway. A large
+  ancillary cannot hide a small one, since scales are not shared.
+
+For the state this is necessary but not sufficient: a singular value is treated as
+zero weight, and its column replaced, only if it is also at most
+`_GSE_SEED_FLOOR`, see `_gse_seed_resolution`. Preserving the state is a hard
+contract with an absolute tolerance, whereas `16 eps` of a large norm can exceed
+it: next to 1000 a true Schmidt value 2^-39 = 1.8e-12 is below 3.6e-12. The two
+demands conflict once the norm exceeds about 28. The column is then kept, whether
+it is content or roundoff. If it is roundoff, its direction depends on the gauge,
+so covariance of zero-weight columns is given up there, and the column is counted
+in `arbitrary_completions`.
 
 `atol` and `rtol` of the caller are separate: they decide which resolved new
 directions are worth a rank, and never act on the state.
 """
 _gse_resolution(scale::Real) = 16 * eps(typeof(float(scale))) * scale
+
+"""
+Largest weight, in absolute terms, that a state column may have and still be
+replaced: ten times below the tolerance 1e-12 to which the state is preserved.
+It is deliberately independent of the state norm, precision and tree size.
+"""
+const _GSE_SEED_FLOOR = 1e-13
+
+"Largest singular value of a state center tensor of norm `scale` that counts as zero."
+_gse_seed_resolution(scale::Real) = min(_gse_resolution(scale), _GSE_SEED_FLOOR)
 
 # ---------------------------------------------------------------------------
 # Frames and coordinates
@@ -502,6 +527,8 @@ struct _GSEProblem{S,A<:TTNS}
     fixed::Dict{Int,Any}
     fixed_edges::Set{Int}
     gauge_errors::Vector{Float64}
+    # Columns of `canonical[1][n]` on that path kept within roundoff of the norm.
+    unresolved::Vector{Int}
 end
 
 function _gse_problem(psi::TTNS, ancillaries, original)
@@ -509,13 +536,14 @@ function _gse_problem(psi::TTNS, ancillaries, original)
     path = path_between(t, t.root, center(psi))
     fixed = Dict{Int,Any}(n => psi[n] for n in path[1:(end - 1)])
     gauge_errors = zeros(Float64, nnodes(t))
+    unresolved = zeros(Int, nnodes(t))
     seed = copy(psi)
     for (child, parent) in zip(Base.reverse(path), Base.reverse(path[1:(end - 1)]))
         # Zero-weight columns have no partner below the edge. Drop them here
         # rather than let a QR invent partners; the declared rank is restored
         # when the frames are installed.
         A = seed.tensors[child]
-        Q = _gse_range(A)
+        Q, unresolved[child] = _gse_range(A)
         link = Q' * A
         gauge_errors[child] = norm(A - Q * link)
         seed.tensors[child] = Q
@@ -540,27 +568,30 @@ function _gse_problem(psi::TTNS, ancillaries, original)
     end
     resolution = [_gse_resolution(Float64(norm(state[t.root]))) for state in canonical]
     return _GSEProblem(t, canonical, weight, coframes, resolution, original, fixed,
-                       Set{Int}(path[2:end]), gauge_errors)
+                       Set{Int}(path[2:end]), gauge_errors, unresolved)
 end
 
 """
 Orthonormal basis of the columns of `F`, a center tensor of the state opened at
-one leg. Its rank is the number of singular values above
-[`_gse_resolution`](@ref) of the norm of `F`, which does not depend on the gauge.
-The vectors come from pivoted Gram-Schmidt instead of the SVD, because that keeps
+one leg, and how many of its vectors are kept only because of the absolute floor.
+The rank is the number of singular values above `_gse_seed_resolution` of the norm
+of `F`; neither depends on the gauge. The vectors come from pivoted Gram-Schmidt instead of the SVD, because that keeps
 small columns accurate relative to themselves.
 """
 function _gse_range(F)
     S, T = spacetype(F), scalartype(F)
     isfinite(norm(F)) ||
         throw(ArgumentError("global_subspace_expand!: non-finite source"))
-    resolution = _gse_resolution(norm(F))
+    zero_weight, roundoff = _gse_seed_resolution(norm(F)), _gse_resolution(norm(F))
+    unresolved = 0
     bases = map(collect(blocks(F))) do (q, B)
         rest = Matrix(B)
-        rank = count(>(resolution), sqrt(dim(q)) .* svdvals(rest))
+        weights = sqrt(dim(q)) .* svdvals(rest)
         columns = Vector{T}[]
-        while length(columns) < rank
+        while length(columns) < count(>(zero_weight), weights)
             v = rest[:, argmax(norm.(eachcol(rest)))]
+            # The SVD can give an exact zero a value above the absolute floor.
+            iszero(norm(v)) && break
             v /= norm(v)
             for u in columns
                 v -= u * (u' * v)
@@ -571,25 +602,27 @@ function _gse_range(F)
                 rest -= v * (v' * rest)
             end
         end
+        unresolved += dim(q) * max(length(columns) - count(>(roundoff), weights), 0)
         q => columns
     end
     basis = zeros(T, codomain(F) ← S((q => length(columns) for (q, columns) in bases)...))
     for (q, columns) in bases, (k, v) in enumerate(columns)
         block(basis, q)[:, k] = v
     end
-    return basis
+    return basis, unresolved
 end
 
 """
 Column frame of the state on the parent side of the edge above `child`, in the
-coordinates of `maps` and `fixed_link` (the bond above the parent).
+coordinates of `maps` and `fixed_link` (the bond above the parent), and the number
+of its columns that are kept although they are within roundoff.
 """
 function _gse_state_coframe(problem::_GSEProblem, weighted, child, maps, fixed_link)
     t = problem.topology
     child in problem.fixed_edges || return _gse_range(weighted)
     parent = t.parent[child]
     A = _gse_lift(problem.fixed[parent], maps, t, parent; skip=child)
-    return _gse_coframe(parent == t.root ? A : _gse_push(A, fixed_link), t, child)
+    return _gse_coframe(parent == t.root ? A : _gse_push(A, fixed_link), t, child), 0
 end
 
 # ---------------------------------------------------------------------------
@@ -883,7 +916,7 @@ function _gse_select_parents(problem::_GSEProblem; trunc, max_add, atol, rtol)
     for n in Base.reverse(postorder(t)), child in t.children[n]
         opened = [_gse_coframe(_gse_lift(down[i][n], up[i], t, n; skip=child), t, child)
                   for i in vectors]
-        fixed = _gse_state_coframe(problem, opened[1], child, up[1], fixed_link[n])
+        fixed, _ = _gse_state_coframe(problem, opened[1], child, up[1], fixed_link[n])
         basis = _gse_orient(fixed, !isdual(problem.original[child]))
         old_spaces[child] = only(domain(basis))
         frame, complement_norms[child] = _gse_provisional(
@@ -1040,6 +1073,26 @@ function _gse_carry(place::_GSEInstallation, problem::_GSEProblem, selection,
     return A, sqrt(lost)
 end
 
+"""
+Edges that meet the edge between `n` and `to`, itself included. A node without a
+physical leg that joins just two bonds only relabels one cut of the physical
+sites, so the edges behind it count as meeting too. The result thus does not
+depend on such nodes being present.
+"""
+function _gse_competing_edges(psi::TTNS, n::Int, to::Int)
+    t = topology(psi)
+    relabels(m) = !hasphys(psi, m) && length(_gse_neighbours(t, m)) == 2 &&
+        (m != t.root || dim(domain(psi[m])[1]) == 1)
+    reached = [n, to]
+    for m in reached # grows while it is traversed
+        relabels(m) && append!(reached, setdiff(_gse_neighbours(t, m), reached))
+    end
+    return setdiff(unique(vcat((_gse_edges_at(t, m) for m in reached)...)), t.root)
+end
+
+"Edges at node `m`, named by their child; the root also yields itself."
+_gse_edges_at(t::TreeTopology, m::Int) = [t.children[m]; m]
+
 _gse_selecting_node(t::TreeTopology, selection, edge::Int) =
     selection.upward ? edge : t.parent[edge]
 
@@ -1050,7 +1103,8 @@ At the selecting end of an edge the directions selected there that survived the
 rank fit come first, then those needed by surviving selections on the edges next
 to it. At the opposite end both kinds compete by weight: the *partners* of the
 edge's own selection, that is, what the ancillaries pair with it, and the
-directions in which selections on adjacent edges extend. For example, below a
+directions in which selections on the edges next to it extend, see
+`_gse_competing_edges`. For example, below a
 binary junction without a physical leg the parent side of one edge *is* the
 other subtree, so a direction selected for the one edge must be installed on the
 other. Then follow partners of selected directions that did not survive, partners
@@ -1091,15 +1145,14 @@ function _gse_install(problem::_GSEProblem, selection, limits, target::Int; atol
         centered = upward || n == t.root ? seed[n] :
             _gse_push(seed[n], seed_links[t.parent[n]])
         F = _gse_open(_gse_lift(centered, seed_links, t, n; skip=to), t, n, to)
-        basis = upward ? F :
+        basis, unresolved = upward ? (F, problem.unresolved[n]) :
             _gse_state_coframe(problem, F, edge, seed_links, fixed_link)
 
         part(e, range) = Any[
             _gse_open(first(_gse_carry(place, problem, selection, e, i, range,
                 path_between(t, _gse_selecting_node(t, selection, e), n); skip=to)),
                 t, n, to) for i in ancillaries]
-        adjacent = [e for e in unique([t.children[n]; t.children[to]; n; to])
-                    if e != t.root && survives(e)]
+        adjacent = filter(survives, _gse_competing_edges(seed, n, to))
         function whole(i)
             A = problem.canonical[i][n]
             n == t.root || (A = A * problem.weight[i][n])
@@ -1120,6 +1173,7 @@ function _gse_install(problem::_GSEProblem, selection, limits, target::Int; atol
             resolutions, _gse_declared(problem, edge, upward), limit(edge, upward);
             atol, rtol)
 
+        completed[edge] += unresolved
         seed_links[n] = frame' * F
         embedding_errors[edge] = (upward ? norm(seed) : 1) *
             norm(F - frame * seed_links[n])

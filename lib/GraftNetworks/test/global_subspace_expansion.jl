@@ -535,7 +535,9 @@ end
     kept = svd(unfolded - b * (b' * unfolded))
     @test kept.S ≈ [2, 1, 0.5]
     rng = Xoshiro(41)
-    for scale in (1, 1000), (start, targets) in ((1, (1, 4)), (3, (4, 3)))
+    # Beyond a norm of about 28 roundoff may exceed the absolute floor below which
+    # state columns can be replaced; see the next test.
+    for scale in (1, 10), (start, targets) in ((1, (1, 4)), (3, (4, 3)))
         plain = move_center!(TTNS(t, [root * scale, A, S, L], 1), start)
         for target in targets, every in (false, true)
             spans = map(0:6) do trial
@@ -600,6 +602,90 @@ end
             # Both bonds selected the direction that finally found no place.
             weaker = a > b ? [b, b] : reverse ? [0, a] : [a, 0]
             @test [edge.selection_error for edge in report.edges] ≈ weaker atol = 1e-13
+        end
+    end
+end
+
+@testset "seed weight above the absolute floor survives a large norm" begin
+    @test Networks._GSE_SEED_FLOOR == 1e-13
+    t = TreeTopology(:root, [:root => :L, :root => :R])
+    e, o = FermionParity(0), FermionParity(1)
+    V, W, C = Vect[FermionParity](e => 2), Vect[FermionParity](e => 1),
+        Vect[FermionParity](o => 1)
+    P, PL = Vect[FermionParity](o => 3), Vect[FermionParity](e => 3)
+    R = zeros(ComplexF64, V ← W)
+    block(R, e)[1, 1] = 1
+    other = product_ttns(ComplexF64, t, Dict(:root => P, :L => PL, :R => V),
+        Dict(:root => (o => 3), :L => (e => 3), :R => (e => 1)))
+    rng = Xoshiro(17)
+    # Below 16 eps of the norm, but above the floor; and an exact zero.
+    for weak in (2.0^-39, 0.0), start in 1:2, target in 1:3, reverse in (false, true),
+            rotate in (false, true)
+        values = [1000, weak]
+        A, L = zeros(ComplexF64, V ⊗ W ⊗ P ← C), zeros(ComplexF64, PL ← V)
+        block(A, o)[1, 1], block(A, o)[4, 1] = start == 1 ? values : [1, 1]
+        block(L, e)[1, 1], block(L, e)[2, 2] = start == 2 ? values : [1, 1]
+        if rotate
+            G = zeros(ComplexF64, V ← V)
+            block(G, e) .= Matrix(qr(randn(rng, ComplexF64, 2, 2)).Q)
+            A, L = absorb_on_leg(A, G, 1), L * G'
+        end
+        seed = TTNS(t, [A, L, R], start)
+        before = categorical_coordinates(seed)
+        _, report = global_subspace_expand!(
+            seed, [other]; reverse, max_add=0, target)
+        # Rounding of a vector of norm 1000 itself is about 1e-13.
+        @test norm(categorical_coordinates(seed) - before) < 1e-12
+        @test report.state_embedding_error < 1e-12
+        @test all(isfinite(norm(seed[n])) for n in 1:3)
+        # The weak column is kept but reported where the center crosses the bond.
+        across_L = report.edges[1]
+        crossed = (start == 2) != (target == 2)
+        @test across_L.rank_after == 2
+        weak > 0 && @test across_L.arbitrary_completions == (crossed ? 1 : 0)
+        rotate || weak == 0 || @test norm(categorical_coordinates(seed) - before) < 1e-13
+    end
+end
+
+@testset "nodes that only relabel a cut do not change the result, reverse=$reverse" for
+        reverse in (false, true)
+    plain = TreeTopology(:root, [:root => :left, :root => :right])
+    inserted = [
+        TreeTopology(:root, [:root => :m, :root => :right, :m => :left]),
+        TreeTopology(:root, [:root => :left, :root => :m, :m => :right]),
+        TreeTopology(:root, [:root => :m1, :root => :right, :m1 => :m2, :m2 => :left]),
+        TreeTopology(:root, [:root => :m1, :root => :m2, :m1 => :left, :m2 => :right]),
+    ]
+    rng = Xoshiro(9)
+    l, r = (Matrix(qr(randn(rng, ComplexF64, n, n)).Q) for n in (3, 2))
+    function run(t, amplitudes, place)
+        product(i, j, amplitude) = begin
+            u = product_ttns(ComplexF64, t, Dict(:left => l[:, i], :right => r[:, j]))
+            u.tensors[1] *= amplitude
+            u
+        end
+        state = product(1, 1, 1)
+        before = to_dense(state)
+        node(id_) = findfirst(==(id_), t.ids)
+        _, report = global_subspace_expand!(state,
+            [product(2, 1, amplitudes[1]), product(3, 2, amplitudes[2])];
+            reverse, target=node(place), max_add=2, trunc=TruncationScheme(maxdim=3))
+        @test norm(to_dense(state) - before) < 1e-14
+        ranks = Dict(t.ids[edge.child] => edge.rank_after for edge in report.edges)
+        errors = Dict(t.ids[edge.child] => edge.selection_error for edge in report.edges)
+        return report.ancillary_projection_errors, ranks, errors
+    end
+    # Dense: the bond holds l1 and the heavier of l2, l3; the lighter one is lost.
+    for amplitudes in ((2, 1), (1, 2)), place in (:root, :right, :left)
+        losses, ranks, _ = run(plain, amplitudes, place)
+        lost = [amplitudes[1] < amplitudes[2] ? amplitudes[1] : 0,
+                amplitudes[2] < amplitudes[1] ? amplitudes[2] : 0]
+        @test losses ≈ (place === :left ? zeros(2) : lost) atol = 1e-13
+        for t in inserted
+            other, other_ranks, other_errors = run(t, amplitudes, place)
+            @test other ≈ losses atol = 1e-13
+            @test all(==(2), values(other_ranks)) && all(==(2), values(ranks))
+            @test maximum(values(other_errors)) <= norm(losses) + 1e-13
         end
     end
 end
