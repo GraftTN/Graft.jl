@@ -1,7 +1,8 @@
 using Test
 import GraftEvolution
-using GraftEvolution: GSEInfo, GlobalSubspaceExpansionInfo,
-    GlobalSubspaceEdgeInfo, TDVP1_GSE, gse_enrich!, step!
+using GraftEvolution: AugmentedBUG2, BUG, GSEInfo, GlobalSubspaceExpansionInfo,
+    GlobalSubspaceEdgeInfo, ParallelBUG1, ParallelBUG2V2, TDVP1_GSE,
+    gse_enrich!, step!
 using GraftFoundation: TensorMap, TreeTopology, TruncationScheme, binary_topology,
     codomain, dim, domain, dual, flip, isleaf, mps_topology, nnodes, nodeid, postorder, ⊗, ←, ℂ
 using GraftNetworks: TTNS, ZipMemoryError, ZipOperator, ZipReport, center,
@@ -57,7 +58,6 @@ end
 @testset "Yang--White ancillary enrichment" begin
     state, operator, _ = _gse_fixture()
     initial = to_dense(state)
-    initial_center = center(state)
     evolver = _paper_gse()
 
     returned, info = gse_enrich!(evolver, state, operator)
@@ -89,7 +89,8 @@ end
             for edge in info.expansion.edges)
     @test info.expansion.ancillary_projection_error ==
         maximum(info.expansion.ancillary_projection_errors)
-    @test center(state) != initial_center || initial_center == state.topo.root
+    @test center(state) == state.topo.root
+    @test info.expansion.target == nodeid(state.topo, state.topo.root)
 end
 
 @testset "caller-owned ancillary shift is independent of dz" begin
@@ -296,7 +297,8 @@ function _center_span(state)
     return reduce(hcat, columns)
 end
 
-@testset "GSE alone admits a four-body direction, reverse=$reverse" for reverse in (false, true)
+@testset "GSE alone admits a four-body direction, reverse=$reverse, target=$place" for
+        reverse in (false, true), place in (:root, :leaf)
     topology = binary_topology(2)
     spin = spin_ops()
     sites = [nodeid(topology, n) for n in 1:nnodes(topology) if isleaf(topology, n)]
@@ -309,13 +311,14 @@ end
     state = product_ttns(
         ComplexF64, topology, Dict(site => ComplexF64[1, 0] for site in sites))
     initial = to_dense(state)
+    target = place === :root ? topology.root : first(postorder(topology))
     flipped = to_dense(product_ttns(
         ComplexF64, topology, Dict(site => ComplexF64[0, 1] for site in sites)))
     dense_operator = dense_hamiltonian(hamiltonian, state)
     @test norm(dense_operator * initial - 2 * initial - flipped) < 1e-13
 
     _, info = gse_enrich!(
-        _paper_gse(; ancillary_shift=0.25, reverse), state, operator)
+        _paper_gse(; ancillary_shift=0.25, reverse), state, operator; target)
 
     @test norm(to_dense(state) - initial) < 1e-12
     @test info.propagation_seconds == 0
@@ -323,13 +326,51 @@ end
     @test all(edge.rank_added == 1 for edge in info.expansion.edges)
     @test info.expansion.capacity_loss == 0
     @test info.expansion.ancillary_projection_error < 1e-12
-    @test center(state) ==
-        (reverse ? first(postorder(topology)) : topology.root)
+    @test center(state) == target
     @test check_arrows(state)
     # Recombining only the center gives |1111>, so every frame on the way to
     # it contains the flipped configuration of its side of the cut.
     span = _center_span(state)
     @test norm(span * (span' * flipped) - flipped) < 1e-12
+
+    # The consumer that starts at `target` moves in the enlarged space at once.
+    dz = -0.05im
+    exact = exp(2dz) * (cosh(dz) * initial + sinh(dz) * flipped)
+    if place === :root
+        for order in (ParallelBUG1(), ParallelBUG2V2(), AugmentedBUG2())
+            advanced = copy(state)
+            step!(BUG(; order, trunc=TruncationScheme(maxdim=8),
+                      memory_cap_bytes=2^28), advanced, operator, dz)
+            @test norm(to_dense(advanced) - exact) < 1e-11
+        end
+    else
+        advanced = product_ttns(ComplexF64, topology,
+            Dict(site => ComplexF64[1, 0] for site in sites))
+        evolver = _paper_gse(; ancillary_shift=0.25, reverse, order=2)
+        step!(evolver, advanced, operator, dz)
+        @test evolver.last_info.expansion.target == nodeid(topology, target)
+        @test norm(to_dense(advanced) - exact) < 1e-11
+    end
+end
+
+@testset "TDVP1 keeps the enrichment on its first center path" begin
+    topology = mps_topology(2)
+    P = ℂ^3
+    X = TensorMap(ComplexF64[0 0 1; 0 0 0; 1 0 0], P ← P)
+    operator = ttno_from_opsum(
+        OpSum() + Term(1.0, SiteOp(:site1, :x, X), SiteOp(:site2, :x, X)),
+        topology, Dict(:site1 => P, :site2 => P); hermitian=true)
+    product(v) = product_ttns(ComplexF64, topology, Dict(:site1 => v, :site2 => v))
+    dz = -0.05im
+    exact = cosh(dz) * to_dense(product(ComplexF64[1, 0, 0])) +
+        sinh(dz) * to_dense(product(ComplexF64[0, 0, 1]))
+    for reverse in (false, true), order in (1, 2)
+        state = product(ComplexF64[1, 0, 0])
+        step!(_paper_gse(; reverse, order, ancillary_order=1, ancillary_shift=0.25,
+                         trunc=TruncationScheme(maxdim=2), max_add=1),
+              state, operator, dz)
+        @test norm(to_dense(state) - exact) < 1e-12
+    end
 end
 
 @testset "GSE rejects bonds that cannot hold their own rank" begin

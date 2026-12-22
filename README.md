@@ -332,9 +332,10 @@ does not imply that every variant in the paper is implemented.
 
    **Provenance:** Global ancillary-Krylov foundation for `TDVP1_GSE`, which
    compresses each `(I - shift*H)` action of the ancillary recurrence in one
-   exterior-weighted tree zip and installs the selected complements through
-   synchronized network sweeps. `TDVP1_LSE`
-   remains the separate local effective-two-site expansion schedule.
+   exterior-weighted tree zip, selects complements at the child or (`reverse`)
+   parent end of every bond, and installs them toward the node where the next
+   integrator starts. `TDVP1_LSE` remains the separate local
+   effective-two-site expansion schedule.
 
 8. **Implicit logarithmic-time evolution** — *implemented; algorithmic basis*
 

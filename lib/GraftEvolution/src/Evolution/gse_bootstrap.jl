@@ -1,11 +1,14 @@
 """
 Per-edge diagnostics for paper-style global subspace expansion.
 
-Ranks describe the installed bond; `capacity_loss` counts directions selected
-in the first sweep (`rank_tentative`) that the row spaces at the two ends of
-the final bonds could not hold. `selected_from` is the endpoint (`:child` or
-`:parent`) whose frame was enlarged, `direction` the orientation of the whole
-sweep. `ancillary_projection_error` is the largest ancillary 2-norm lost at
+Ranks describe the installed bond. Of the `rank_tentative` selected directions,
+`capacity_loss` were removed because a row space at one end of a final bond
+cannot hold them, and `reselection_loss` because the installed frame, which
+points to the promised center, had no direction left for them.
+`arbitrary_completions` counts zero-weight columns of the input rank that the
+ancillaries could not determine. `selected_from` is the end (`:child` or
+`:parent`) at which directions were selected, `direction` the orientation of
+the selection. `ancillary_projection_error` is the largest ancillary 2-norm lost at
 this edge; compare it with `ancillary_complement_norm`, the largest ancillary
 norm outside the state basis before selection.
 """
@@ -20,6 +23,8 @@ struct GlobalSubspaceEdgeInfo
     selected_from::Symbol
     rank_tentative::Int
     capacity_loss::Int
+    reselection_loss::Int
+    arbitrary_completions::Int
     ancillary_complement_norm::Float64
 end
 
@@ -28,16 +33,19 @@ Diagnostics for one complete global-subspace expansion after its ranks were
 reconciled. The projection errors are the total 2-norm each ancillary lost to
 the installed bonds; the compression error made while generating an ancillary
 is reported separately in `GSEInfo.ancillary_compression`.
-`state_embedding_error` bounds the 2-norm change of the state, and `sweeps`
-counts selection sweeps (more than one when bond capacities were binding).
+`target` is the node where the orthogonality center was left. The rank losses
+are sums over edges, `state_embedding_error` bounds the 2-norm change of the
+state, and `sweeps` counts installation sweeps.
 """
 struct GlobalSubspaceExpansionInfo
     reverse::Bool
+    target::Symbol
     edges::Vector{GlobalSubspaceEdgeInfo}
     state_embedding_error::Float64
     ancillary_projection_error::Float64
     ancillary_projection_errors::Vector{Float64}
     capacity_loss::Int
+    reselection_loss::Int
     sweeps::Int
 end
 
@@ -72,11 +80,6 @@ struct GSEInfo{S<:Number}
     propagation_seconds::Float64
 end
 
-# Where an enrichment leaves the orthogonality center unless the caller says
-# otherwise: `false` is the root, `true` the first postorder leaf. This is the
-# only place that chooses; `global_subspace_expand!` maps it to a node.
-const _GSE_DEFAULT_REVERSE = false
-
 """
     TDVP1_GSE(; ancillary_shift, zip_maxdim, memory_cap_bytes,
               ancillary_order=2, ancillary_trunc=TruncationScheme(maxdim=100),
@@ -90,7 +93,10 @@ and embed `psi` in the common enlarged manifold. The enlarged ranks fit the
 row spaces at both ends of every bond; a state whose own bonds do not fit is
 rejected (see `GraftNetworks.global_subspace_expand!`). `ancillary_shift` is an
 explicit caller-owned parameter, never inferred from the propagation step `dz`.
-The auxiliaries are not normalized or orthogonalized.
+The auxiliaries are not normalized or orthogonalized. `reverse` selects
+directions at the parent instead of the child end of every bond. It does not
+decide where the center ends: `step!` always enriches toward the first
+postorder leaf, where TDVP1 starts.
 
 `C` is one `GraftNetworks.zip_compress` of the combined sum: no exact operator
 product or block sum of the whole tree is formed. `zip_maxdim` caps the working
@@ -115,7 +121,7 @@ Base.@kwdef mutable struct TDVP1_GSE{S<:Number} <: Evolver
     max_add::Int = 8
     enrichment_atol::Float64 = 1e-12
     enrichment_rtol::Float64 = 1e-10
-    reverse::Bool = _GSE_DEFAULT_REVERSE
+    reverse::Bool = false
     order::Int = 2
     krylovdim::Int = 30
     tol::Float64 = 1e-12
@@ -132,22 +138,28 @@ Base.@kwdef mutable struct TDVP1_GSE{S<:Number} <: Evolver
 end
 
 """
-    gse_enrich!(ev, psi, H) -> (psi, info)
+    gse_enrich!(ev, psi, H; target=topology(psi).root) -> (psi, info)
 
 Generate the shifted auxiliaries, synchronously enrich every tree edge, and
-return typed diagnostics.  This operation performs
-no time propagation; [`step!`](@ref) follows it with TDVP1.
+return typed diagnostics. This operation performs no time propagation;
+[`step!`](@ref) follows it with TDVP1.
+
+The orthogonality center is left at node `target`, for either value of
+`ev.reverse`. It must be the node where the consumer starts, because a later
+QR move replaces the new directions on its way. The default is the root, where
+[`BUG`](@ref) starts; `TDVP1` starts at the first postorder leaf.
 """
-function gse_enrich!(ev::TDVP1_GSE, psi::TTNS, H::TTNO)
+function gse_enrich!(ev::TDVP1_GSE, psi::TTNS, H::TTNO;
+                     target::Int=topology(psi).root)
     staged = copy(psi)
-    info = _gse_enrich_staged!(ev, staged, H)
+    info = _gse_enrich_staged!(ev, staged, H, target)
     _replace_state!(psi, staged)
     ev.last_info = info
     ev.cache = nothing
     return psi, info
 end
 
-function _gse_enrich_staged!(ev::TDVP1_GSE, psi::TTNS, H::TTNO)
+function _gse_enrich_staged!(ev::TDVP1_GSE, psi::TTNS, H::TTNO, target::Int)
     _check_gse(ev, psi, H)
     initial_bonds = _gse_bond_dimensions(psi)
     ancillary_started = time_ns()
@@ -157,6 +169,7 @@ function _gse_enrich_staged!(ev::TDVP1_GSE, psi::TTNS, H::TTNO)
     _, raw_report = global_subspace_expand!(
         psi,
         ancillaries;
+        target,
         trunc=ev.trunc,
         max_add=ev.max_add,
         atol=ev.enrichment_atol,
@@ -187,7 +200,9 @@ end
 
 function step!(ev::TDVP1_GSE, psi::TTNS, H::TTNO, dz::Number)
     staged = copy(psi)
-    enrichment_info = _gse_enrich_staged!(ev, staged, H)
+    # TDVP1 opens its first sweep at this leaf.
+    enrichment_info = _gse_enrich_staged!(
+        ev, staged, H, first(postorder(topology(staged))))
     base = TDVP1(
         order=ev.order,
         krylovdim=ev.krylovdim,
@@ -315,17 +330,21 @@ function _gse_expansion_info(t::TreeTopology, report)
             edge.selected_from,
             edge.rank_tentative,
             edge.capacity_loss,
+            edge.reselection_loss,
+            edge.arbitrary_completions,
             edge.ancillary_complement_norm,
         )
         for edge in report.edges
     ]
     return GlobalSubspaceExpansionInfo(
         report.reverse,
+        nodeid(t, report.target),
         edges,
         report.state_embedding_error,
         report.ancillary_projection_error,
         report.ancillary_projection_errors,
         report.capacity_loss,
+        report.reselection_loss,
         report.sweeps,
     )
 end
