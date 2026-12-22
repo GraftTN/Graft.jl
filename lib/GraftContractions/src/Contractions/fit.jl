@@ -1032,12 +1032,14 @@ struct _FitDoubleCache
     envs::Dict{Tuple{Int,Int},AbstractTensorMap}
     plans::Dict{Planning.PlanKey,Planning.ContractionPlan}
     rootcaps::Dict{Tuple,AbstractTensorMap}
+    memory_cap_bytes::Union{Nothing,Int}
 end
-_FitDoubleCache(topo::TreeTopology, leftop::TTNO, rightop::TTNO) =
+_FitDoubleCache(topo::TreeTopology, leftop::TTNO, rightop::TTNO;
+                memory_cap_bytes::Union{Nothing,Int}=nothing) =
     _FitDoubleCache(topo, leftop, rightop,
                     Dict{Tuple{Int,Int},AbstractTensorMap}(),
                     Dict{Planning.PlanKey,Planning.ContractionPlan}(),
-                    Dict{Tuple,AbstractTensorMap}())
+                    Dict{Tuple,AbstractTensorMap}(), memory_cap_bytes)
 
 _fit_double_scalar_type(left::TTNS, leftop::TTNO,
                         right::TTNS, rightop::TTNO) =
@@ -1049,10 +1051,19 @@ function _fit_double_root_cap!(c::_FitDoubleCache, T::DataType, capspace)
     end
 end
 
-function _fit_double_execute!(c::_FitDoubleCache, kind::Symbol,
+function _fit_double_execute!(c::_FitDoubleCache, u::Int, kind::Symbol,
                               spec::Planning.ContractionSpec,
                               operands::Tuple, T::DataType)
     plan, _ = Planning.get_or_plan!(c.plans, kind, spec, operands, T)
+    if c.memory_cap_bytes !== nothing
+        # The plan already charges its operands, including the incident
+        # messages. Other retained subtrees remain live through execution.
+        retained = sum((_env_payload_bytes(E) for ((_, parent), E) in c.envs
+                        if parent != u); init=0)
+        requested = BigInt(retained) + _environment_plan_live_bytes(plan)
+        requested <= c.memory_cap_bytes || throw(ZipMemoryError(
+            nodeid(c.topo, u), :double_layer, requested, c.memory_cap_bytes))
+    end
     return Planning.execute(plan, operands)
 end
 
@@ -1157,23 +1168,24 @@ function _fit_double_env!(c::_FitDoubleCache, left::TTNS, right::TTNS,
             _fit_double_env!(c, left, right, w, u)
         end
         spec, operands = _fit_double_spec(c, left, right, u, v)
-        _fit_double_execute!(c, :fit_double_env, spec, operands,
+        _fit_double_execute!(c, u, :fit_double_env, spec, operands,
                              _fit_double_scalar_type(left, c.leftop,
                                                      right, c.rightop))
     end
 end
 
 function _fit_double_overlap(left::TTNS, leftop::TTNO,
-                             right::TTNS, rightop::TTNO)
+                             right::TTNS, rightop::TTNO;
+                             memory_cap_bytes::Union{Nothing,Int}=nothing)
     left.topo == right.topo == leftop.topo == rightop.topo ||
         throw(ArgumentError("fit double overlap: topologies differ"))
-    c = _FitDoubleCache(left.topo, leftop, rightop)
+    c = _FitDoubleCache(left.topo, leftop, rightop; memory_cap_bytes)
     r = left.topo.root
     for w in neighbors(c.topo, r)
         _fit_double_env!(c, left, right, w, r)
     end
     spec, operands = _fit_double_spec(c, left, right, r, 0)
-    return _fit_double_execute!(c, :fit_double_scalar, spec, operands,
+    return _fit_double_execute!(c, r, :fit_double_scalar, spec, operands,
                                  _fit_double_scalar_type(left, leftop,
                                                          right, rightop))
 end
