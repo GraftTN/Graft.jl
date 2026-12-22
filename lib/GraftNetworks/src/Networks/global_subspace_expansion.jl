@@ -24,18 +24,23 @@ independently of `target`:
 
 With state basis `B` at the selecting end, the leading left singular vectors of
 `(1 - B B')[F_1 ... F_p]` are appended, limited by `max_add` and the room below
-`trunc.maxdim`. All state columns with weight, however small, and those lying in
-frames that the input gauge defines count as `B`; the state is never truncated. The remaining declared rank is filled
-from the ancillaries first and does not count toward `max_add`.
+`trunc.maxdim`. All state content above roundoff of the state norm, and columns
+lying in frames that the input gauge defines, count as `B`; no larger weight is
+ever dropped. The remaining declared rank is filled from the ancillaries first
+and does not count toward `max_add`. `Networks._gse_resolution` states the one
+rule by which roundoff is recognized.
 
 The selected ranks are then reduced to the largest profile that fits the row
 spaces at both ends of every edge, and frames pointing to `target` are
 installed. A frame at the selecting end keeps the selected directions,
 re-expressed in the installed neighbouring bonds, weakest dropped first. A frame
-at the opposite end first takes the directions that the ancillaries pair with
-the selected ones, then those they pair with old state directions. Ranks for which no direction is left are given up and the
-fit is repeated. The rank of the input is never reduced: an input whose own
-bonds do not fit raises an `ArgumentError`.
+at the opposite end must serve several selections at once: the directions paired
+with those selected on its own edge, and those needed by the selections on the
+edges next to it. They compete by weight within each sector; what the
+ancillaries pair with old state directions only comes afterwards. Selections
+whose rank does not survive have no say: ranks for which no direction is left
+are given up, and all frames are then chosen again. The rank of the input is
+never reduced: an input whose own bonds do not fit raises an `ArgumentError`.
 
 `memory_cap_bytes` bounds the planned payload of the sweep, see
 [`GSEMemoryEstimate`](@ref). The plan uses only bond spaces; a larger one raises
@@ -52,9 +57,10 @@ report describes the installed result:
   `rank_tentative - rank_after = capacity_loss + reselection_loss`;
   `arbitrary_completions`, zero-weight columns of the input rank for which the
   ancillaries offered no direction and an arbitrary one was used;
-  `selection_error`, the 2-norm over all ancillaries of their part along the
-  directions selected here that the installed frame misses, whatever the reason
-  (equal ranks do not imply that the selected directions were kept);
+  `selection_error`, the distance of the ancillaries' parts along the
+  directions selected here (`rank_tentative`) from the installed manifold, as a
+  2-norm over all ancillaries. It covers every cause at every node: a rank given
+  up as well as a direction displaced by another one at equal rank;
   `selected_from` (`:child` or `:parent`), `state_embedding_error`,
   `ancillary_projection_error` and `ancillary_complement_norm`. The last two
   are maxima over the ancillaries of the norm lost at this edge and of the norm
@@ -107,12 +113,14 @@ function global_subspace_expand!(
     while true
         limits = _gse_fit_profile(psi, original, proposed)
         capacity_loss .+= dim.(proposed) .- dim.(limits)
-        sweeps > 0 && limits == proposed && break
-        # Each repeat strictly lowers an integer rank bounded below by the seed.
         installed = _gse_install(problem, selection, limits, target; atol, rtol)
         sweeps += 1
         proposed = map(n -> virtualspace(installed.state, n), 1:nnodes(t))
+        # Otherwise some selection had influence but got no rank: choose again
+        # without it. Each repeat strictly lowers a rank bounded by the seed.
+        proposed == limits && break
     end
+    selection_errors = _gse_selection_errors(problem, selection, installed)
 
     edge_losses, lost = _gse_projection_losses(
         installed.state, problem.canonical[2:end])
@@ -132,7 +140,7 @@ function global_subspace_expand!(
             capacity_loss=capacity_loss[child],
             reselection_loss=removed - capacity_loss[child],
             arbitrary_completions=installed.completed[child],
-            selection_error=installed.selection_errors[child],
+            selection_error=selection_errors[child],
             state_embedding_error=installed.embedding_errors[child] +
                 problem.gauge_errors[child],
             ancillary_projection_error=edge_losses[child],
@@ -268,12 +276,13 @@ end
 Planned payload of one `global_subspace_expand!`, from bond spaces alone.
 
 - `source_copy_bytes`: root-centered copies of the state and all ancillaries,
-  their center links, and the copy moved while the final losses are measured.
+  their frames in the opposite direction, their center links, and the copy moved
+  while the final losses are measured.
 - `joint_frame_bytes`: exact shared bases of sibling subtrees and the
   coordinates in them. Zero for child-side selection. Their ranks can reach the
   sum of the ranks of all vectors.
-- `selection_bytes`: provisional frames, overlaps and projected tensors.
-- `installation_bytes`: installed frames, overlaps and projected tensors.
+- `selection_bytes`: provisional frames, overlaps and pushed tensors.
+- `installation_bytes`: installed frames, overlaps and loss operators.
 - `workspace_bytes`: largest temporary storage at one node.
 - `peak_bytes`: their sum, because all but the workspace are held together.
 
@@ -338,17 +347,17 @@ function _gse_plan_memory(
     needed = _gse_joint_nodes(t)
     copies = joint_bytes = selection = installation = workspace = big(0)
     source_sizes = [sum(n -> bytes(legs(n, b), b[n]), 1:nodes) for b in bond]
-    copies += sum(source_sizes) + maximum(source_sizes)
+    copies += 2 * sum(source_sizes) + maximum(source_sizes)
     several = length(vectors)
     for n in 1:nodes
         everything = total((bond[1][n], sources[n]))
         repeated = total(fill(provisional[n], several))
+        near = total((provisional[n], joint[n]))
         overlap(V) = bytes(S[V], everything)
         copies += sum(b -> bytes(S[b[n]], b[n]), bond)
         installation += bytes(legs(n, installed), installed[n]) + overlap(installed[n]) +
-            bytes(S[installed[n]], total((provisional[n], joint[n]))) +
-            2 * sum(b -> bytes(legs(n, b), installed[n]), bond) +
-            several * bytes(legs(n, provisional), installed[n])
+            2 * (overlap(near) + bytes(S[near], near)) +
+            sum(b -> bytes(S[b[n]], b[n]), bond)
         if reverse
             needed[n] && (joint_bytes += bytes(legs(n, joint), joint[n]) + overlap(joint[n]))
             if n != t.root
@@ -361,7 +370,7 @@ function _gse_plan_memory(
             selection += sum(b -> bytes(legs(n, b), provisional[n]), bond)
         else
             selection += bytes(legs(n, provisional), total((provisional[n], everything))) +
-                overlap(provisional[n])
+                2 * overlap(provisional[n])
         end
         # Panels opened at each leg of the node, with intermediate absorptions
         # covered by the larger of old and new child bonds.
@@ -376,8 +385,11 @@ function _gse_plan_memory(
             push!(panels, bytes(others, dual(total((bond[1][child], sources[child],
                 fill(provisional[child], several)...)))))
         end
-        # Up to four candidate groups, residuals, and the factorization itself.
-        workspace = max(workspace, 12 * maximum(panels))
+        # Residuals and the factorization itself, and one candidate list for each
+        # edge at either end of the current one.
+        lists = length(_gse_neighbours(t, n)) +
+            maximum(m -> length(_gse_neighbours(t, m)), _gse_neighbours(t, n); init=0)
+        workspace = max(workspace, (12 + lists) * maximum(panels))
     end
     peak = copies + joint_bytes + selection + installation + workspace
     peak <= memory_cap_bytes || throw(ZipMemoryError(
@@ -401,14 +413,41 @@ function _gse_check_canonical(state::TTNS)
     return nothing
 end
 
+"""
+    _gse_resolution(scale)
+
+The single rule for telling content from roundoff: `16 eps * scale`, where
+`scale` is the norm of the *whole* tensor before anything was projected out or
+cancelled. For every weighted tensor this is the norm of the state or ancillary
+it belongs to; for the isometric subtree frames of `_gse_joint_frames`, which
+carry no weights, it is the norm of the frame. Each vector has its own scale.
+
+- *Why this scale.* Vectors are canonical, so a center tensor has the norm of its
+  vector at every node, edge and end, and unitary changes of any bond basis leave
+  it alone. Contractions of such tensors have errors of a few eps of it. The norm
+  of a column is no substitute: if the column vanishes by cancellation, its
+  computed norm is 0 or 1e-17 depending on the gauge, and nothing in it reveals
+  that it is roundoff.
+- *What it is compared with.* Singular values, or norms, of the tensor or of what
+  remains of it outside a basis; never individual columns, which mix under a
+  change of the bond basis.
+- *What it can drop.* Only parts below `16 eps` (3.6e-15 in double precision) of
+  their own vector, the size of the errors that gauge changes make anyway. A
+  Schmidt value 1e-11 next to 1000 is 1e-14 of the norm, above the threshold, and
+  is kept. A large ancillary cannot hide a small one, since scales are not shared.
+
+`atol` and `rtol` of the caller are separate: they decide which resolved new
+directions are worth a rank, and never act on the state.
+"""
+_gse_resolution(scale::Real) = 16 * eps(typeof(float(scale))) * scale
+
 # ---------------------------------------------------------------------------
 # Frames and coordinates
 #
 # All vectors are kept canonical at the root: `canonical[1]` is the state, the
 # others are the ancillaries. No center is moved while frames are chosen.
 # Instead, `up[i][n]` expresses the subtree frame `n` of vector `i` in a common
-# basis of that subtree, and `down[i][n]` is the tensor of vector `i` at `n`
-# when the center is there and the bond above `n` is in a common basis.
+# basis of that subtree.
 # ---------------------------------------------------------------------------
 
 "Columns of `A` at node `t.parent[child]` with the leg to `child` left open."
@@ -434,6 +473,17 @@ _gse_push(A, link) = A * pivotal_link(transpose(link))
 _gse_orient(F, flipped::Bool) =
     isdual(only(domain(F))) == flipped ? F : flip(F, numind(F))
 
+_gse_neighbours(t::TreeTopology, n::Int) =
+    t.parent[n] == 0 ? t.children[n] : [t.children[n]; t.parent[n]]
+
+"Matrix from the bond between `n` and its neighbour `to` to the other legs of `A`."
+_gse_open(A, t::TreeTopology, n::Int, to::Int) =
+    to == t.parent[n] ? A : _gse_coframe(A, t, to)
+
+"Apply `M`, a map between column spaces of frames at `from`, to the leg toward `from`."
+_gse_attach(A, t::TreeTopology, n::Int, from::Int, M) = from == t.parent[n] ?
+    _gse_push(A, M) : absorb_on_leg(A, pivotal_link(M), childslot(t, n, from))
+
 _gse_append(frame, columns) = dim(only(domain(columns))) == 0 ? frame :
     catdomain(frame, _gse_orient(columns, isdual(only(domain(frame)))))
 
@@ -442,6 +492,9 @@ struct _GSEProblem{S,A<:TTNS}
     canonical::Vector{A}
     # `weight[i][n]`: `canonical[i][n] * weight` has the center of `i` at `n`.
     weight::Vector{Vector{Any}}
+    # `coframes[i][n]`: isometry of `i` on the parent side of the edge above `n`.
+    coframes::Vector{Vector{Any}}
+    resolution::Vector{Float64}
     original::Vector{S}
     # State tensors on the path from the root to the input center (exclusive).
     # Their coframes are fixed by the input gauge, zero-weight columns included.
@@ -472,40 +525,41 @@ function _gse_problem(psi::TTNS, ancillaries, original)
     canonical = [seed; [move_center!(copy(a), t.root) for a in ancillaries]]
     all(state -> isfinite(norm(state)), canonical) ||
         throw(ArgumentError("global_subspace_expand!: non-finite source"))
-    weight = map(canonical) do state
+    coframes = [Vector{Any}(nothing, nnodes(t)) for _ in canonical]
+    weight = map(canonical, coframes) do state, isometries
         links = Vector{Any}(nothing, nnodes(t))
         for n in Base.reverse(postorder(t))
             centered = n == t.root ? state[n] : state[n] * links[n]
             for child in t.children[n]
-                _, link = left_orth(_gse_coframe(centered, t, child))
+                isometries[child], link = left_orth(_gse_coframe(centered, t, child))
                 links[child] = pivotal_link(transpose(link))
             end
         end
         links
     end
-    return _GSEProblem(t, canonical, weight, original, fixed,
+    resolution = [_gse_resolution(Float64(norm(state[t.root]))) for state in canonical]
+    return _GSEProblem(t, canonical, weight, coframes, resolution, original, fixed,
                        Set{Int}(path[2:end]), gauge_errors)
 end
 
 """
-Orthonormal basis of the state columns `F` by pivoted Gram-Schmidt. A column
-counts as dependent only if what remains of it is roundoff relative to *its own*
-norm, never relative to the whole state: small Schmidt values are state content.
-Weight that cannot be told from roundoff is kept.
+Orthonormal basis of the columns of `F`, a center tensor of the state opened at
+one leg. Its rank is the number of singular values above
+[`_gse_resolution`](@ref) of the norm of `F`, which does not depend on the gauge.
+The vectors come from pivoted Gram-Schmidt instead of the SVD, because that keeps
+small columns accurate relative to themselves.
 """
 function _gse_range(F)
     S, T = spacetype(F), scalartype(F)
+    isfinite(norm(F)) ||
+        throw(ArgumentError("global_subspace_expand!: non-finite source"))
+    resolution = _gse_resolution(norm(F))
     bases = map(collect(blocks(F))) do (q, B)
         rest = Matrix(B)
-        all(isfinite, rest) ||
-            throw(ArgumentError("global_subspace_expand!: non-finite source"))
-        dependent = [4 * eps(real(T)) * norm(column) for column in eachcol(rest)]
+        rank = count(>(resolution), sqrt(dim(q)) .* svdvals(rest))
         columns = Vector{T}[]
-        while length(columns) < size(rest, 1)
-            sizes = [norm(v) > tol ? norm(v) : zero(tol)
-                     for (v, tol) in zip(eachcol(rest), dependent)]
-            all(iszero, sizes) && break
-            v = rest[:, argmax(sizes)]
+        while length(columns) < rank
+            v = rest[:, argmax(norm.(eachcol(rest)))]
             v /= norm(v)
             for u in columns
                 v -= u * (u' * v)
@@ -543,22 +597,22 @@ end
 
 """
 Left singular vectors and values of the candidates outside `basis`, or
-`nothing`; and the largest candidate norm outside `basis`.
+`nothing`; and the largest candidate norm outside `basis`. What remains of
+`candidates[i]` below `resolutions[i]` is roundoff, see [`_gse_resolution`](@ref).
 
-Roundoff is removed from each candidate relative to its own norm, so that a
-large one can neither hide nor contaminate a small one. For the same reason the
-joint factorization proceeds by scale: one SVD resolves only the singular values
-near its largest, so those are removed and the rest is factorized again.
+One SVD resolves only the singular values near its largest. The joint
+factorization therefore proceeds by scale: the large ones are removed and the
+rest is factorized again, so that candidates of very different norm stay apart.
 """
-function _gse_complement(basis, candidates)
+function _gse_complement(basis, candidates, resolutions)
     parts = Tuple{Any,Float64}[]
     complement_norm = 0.0
-    for F in candidates
+    for (F, resolution) in zip(candidates, resolutions)
         isfinite(norm(F)) ||
             throw(ArgumentError("global_subspace_expand!: non-finite source"))
         residual = _bug_remove_frame(F, basis)
         complement_norm = max(complement_norm, Float64(norm(residual)))
-        push!(parts, (residual, 100 * eps(real(scalartype(F))) * Float64(norm(F))))
+        push!(parts, (residual, resolution))
     end
     scales = Tuple{Any,Any}[]
     while true
@@ -642,12 +696,13 @@ end
 """
 Provisional enlargement of the state frame `basis`. `declared(q)` is the input
 rank in sector `q`: columns filling it are not additions. Returns the frame,
-whose leading columns are `basis` and whose others are ordered by weight; each
-candidate's part along the new columns; and the complement norm.
+whose leading columns are `basis` and whose others are ordered by weight, and
+the complement norm.
 """
-function _gse_provisional(basis, candidates, declared, room; trunc, atol, rtol)
-    found, complement_norm = _gse_complement(basis, candidates)
-    found === nothing && return basis, Any[], complement_norm
+function _gse_provisional(
+        basis, candidates, resolutions, declared, room; trunc, atol, rtol)
+    found, complement_norm = _gse_complement(basis, candidates, resolutions)
+    found === nothing && return basis, complement_norm
     U, values = found
     old = only(domain(basis))
     (filling, _), (rest, weight) = _gse_split_columns(
@@ -661,19 +716,7 @@ function _gse_provisional(basis, candidates, declared, room; trunc, atol, rtol)
                              discarded_weight=trunc.discarded_weight))
         added = _gse_append(filling, rest * choice)
     end
-    dim(only(domain(added))) == 0 && return basis, Any[], complement_norm
-    frame = _gse_extend(basis, added)
-    return frame, Any[added * (added' * F) for F in candidates], complement_norm
-end
-
-"Copy of `F` with every open column outside `range(q)` set to zero."
-function _gse_keep_columns(F, range)
-    kept = zero(F)
-    for (q, B) in blocks(kept)
-        index = intersect(axes(B, 2), range(q))
-        copyto!(view(B, :, index), view(block(F, q), :, index))
-    end
-    return kept
+    return _gse_extend(basis, added), complement_norm
 end
 
 "Copy of the overlap `link` with every frame column outside `range(q)` set to zero."
@@ -687,29 +730,63 @@ function _gse_keep_rows(link, range)
 end
 
 """
-Installed frame of at most `limit(q)` columns: the state frame, then the
-strongest directions of each candidate group in turn. Rank below `declared(q)`
-that no group can fill is completed arbitrarily; the count is returned.
+Extend `frame` to at most `limit(q)` columns by the directions of several
+candidate lists, heaviest first in every sector. The weight of a direction is the
+largest singular value it has in any one list. Lists are not summed, so a
+direction needed by many of them gains no weight from that. Columns beyond the
+input rank `declared(q)` must exceed the caller's tolerances.
 """
-function _gse_installed(basis, groups, declared, limit; atol, rtol)
+function _gse_compete(frame, lists, resolutions, declared, limit; atol, rtol)
+    tolerance = nothing
+    while true
+        found = [first(_gse_complement(frame, list, resolutions)) for list in lists]
+        found = filter(!isnothing, found)
+        isempty(found) && return frame
+        tolerance === nothing &&
+            (tolerance = maximum(_gse_tolerance(values, atol, rtol) for (_, values) in found))
+        space_ = only(domain(frame))
+        spectra = [Dict(q => sort(real(diag(B)); rev=true) for (q, B) in blocks(values))
+                   for (_, values) in found]
+        # Removing accepted directions can only lower the other lists, so the
+        # leading list may place all columns that outweigh the best of the others.
+        accepted = [Dict{sectortype(frame),Int}() for _ in found]
+        for q in union(keys.(spectra)...)
+            sigmas = [get(spectrum, q, Float64[]) for spectrum in spectra]
+            tops = [isempty(sigma) ? 0.0 : first(sigma) for sigma in sigmas]
+            lead = argmax(tops)
+            bar = maximum(tops[k] for k in eachindex(tops) if k != lead; init=0.0)
+            needed = max(declared(q) - dim(space_, q), 0)
+            accepted[lead][q] = count(enumerate(sigmas[lead])) do (k, sigma)
+                sigma >= bar && k <= limit(q) - dim(space_, q) &&
+                    (k <= needed || sigma > tolerance)
+            end
+        end
+        all(counts -> all(iszero, values(counts)), accepted) && return frame
+        for ((U, values), counts) in zip(found, accepted)
+            (columns, _), _ = _gse_split_columns(
+                U, values, q -> get(counts, q, 0), _ -> 0, 0.0)
+            frame = _gse_extend(frame, columns)
+        end
+    end
+end
+
+"""
+Installed frame of at most `limit(q)` columns: the state frame, then the
+directions of each group in turn. A group is a function returning candidate
+lists, which compete, and is evaluated only while there is room. Rank below
+`declared(q)` that no group can fill is completed arbitrarily; the count is
+returned.
+"""
+function _gse_installed(basis, groups, resolutions, declared, limit; atol, rtol)
     frame = basis
+    ambient = fuse(codomain(frame))
     for group in groups
         space_ = only(domain(frame))
-        missing_(q) = limit(q) - dim(space_, q)
-        ambient = fuse(codomain(frame))
-        any(q -> min(missing_(q), dim(ambient, q) - dim(space_, q)) > 0,
+        any(q -> min(limit(q), dim(ambient, q)) > dim(space_, q),
             sectors(ambient)) || break
-        found, _ = _gse_complement(frame, group)
-        found === nothing && continue
-        U, values = found
-        (needed, _), (extra, _) = _gse_split_columns(
-            U, values,
-            q -> clamp(declared(q) - dim(space_, q), 0, missing_(q)),
-            missing_, _gse_tolerance(values, atol, rtol))
-        frame = _gse_extend(_gse_extend(frame, needed), extra)
+        frame = _gse_compete(frame, group(), resolutions, declared, limit; atol, rtol)
     end
     space_ = only(domain(frame))
-    ambient = fuse(codomain(frame))
     completed = sum(
         q -> dim(q) * max(declared(q) - dim(space_, q), 0), sectors(ambient); init=0)
     if completed > 0
@@ -729,11 +806,20 @@ end
 # ---------------------------------------------------------------------------
 # Provisional selection
 #
-# `frames[n]` spans subtree `n` in common coordinates: the enlarged child frame,
-# or for parent selection the exact joint basis used by its siblings.
-# `pieces[n]`: the part of each ancillary along the columns selected at `n`, and
-# `old_spaces[n]` the space of the state columns that precede them.
+# `columns[n]` is the enlarged state frame at the selecting end of the edge above
+# `n`, `old_spaces[n]` the space of its leading columns that belong to the state,
+# and `links[n][i]` the overlap of `columns[n]` with vector `i` centered there.
+# `near` holds the frames in whose coordinates `columns` are expressed.
 # ---------------------------------------------------------------------------
+
+"""
+Isometric tensors of one vector or basis: `up[n]` at node `n` toward its parent,
+`down[n]` at the parent of `n` toward `n`, opened at that leg.
+"""
+struct _GSEFrames
+    up::Vector{Any}
+    down::Vector{Any}
+end
 
 function _gse_declared(problem::_GSEProblem, child::Int, upward::Bool)
     space_ = problem.original[child]
@@ -758,7 +844,7 @@ function _gse_select_children(problem::_GSEProblem; trunc, max_add, atol, rtol)
     nodes = nnodes(t)
     up = [Vector{Any}(nothing, nodes) for _ in problem.canonical]
     frames = Vector{Any}(nothing, nodes)
-    pieces = Vector{Any}(nothing, nodes)
+    links = Vector{Any}(nothing, nodes)
     old_spaces = Vector{Any}(nothing, nodes)
     spaces = copy(problem.original)
     complement_norms = zeros(Float64, nodes)
@@ -769,17 +855,15 @@ function _gse_select_children(problem::_GSEProblem; trunc, max_add, atol, rtol)
         basis = _gse_orient(lifted[1], isdual(problem.original[n]))
         candidates = [lifted[i] * problem.weight[i][n] for i in 2:length(lifted)]
         old_spaces[n] = only(domain(basis))
-        frames[n], pieces[n], complement_norms[n] = _gse_provisional(
-            basis, candidates, _gse_declared(problem, n, true),
+        frames[n], complement_norms[n] = _gse_provisional(
+            basis, candidates, problem.resolution[2:end], _gse_declared(problem, n, true),
             min(max_add, trunc.maxdim - dim(problem.original[n])); trunc, atol, rtol)
         spaces[n] = _gse_bond_space(problem, n, frames[n], true)
         foreach((maps, F) -> maps[n] = frames[n]' * F, up, lifted)
+        links[n] = [up[i][n] * problem.weight[i][n] for i in eachindex(up)]
     end
-    # The ancillaries projected onto all selected frames differ only here.
-    projected = [_gse_lift(problem.canonical[i][t.root], up[i], t, t.root)
-                 for i in 2:length(up)]
-    return (; upward=true, spaces, complement_norms, frames, pieces, old_spaces,
-            projected)
+    near = _GSEFrames(frames, Vector{Any}(nothing, nodes))
+    return (; upward=true, spaces, complement_norms, columns=frames, near, old_spaces, links)
 end
 
 function _gse_select_parents(problem::_GSEProblem; trunc, max_add, atol, rtol)
@@ -790,7 +874,6 @@ function _gse_select_parents(problem::_GSEProblem; trunc, max_add, atol, rtol)
     down = [Vector{Any}(nothing, nodes) for _ in vectors]
     coframes = Vector{Any}(nothing, nodes)
     links = Vector{Any}(nothing, nodes)
-    pieces = Vector{Any}(nothing, nodes)
     old_spaces = Vector{Any}(nothing, nodes)
     fixed_link = Vector{Any}(nothing, nodes)
     spaces = copy(problem.original)
@@ -802,8 +885,9 @@ function _gse_select_parents(problem::_GSEProblem; trunc, max_add, atol, rtol)
         fixed = _gse_state_coframe(problem, opened[1], child, up[1], fixed_link[n])
         basis = _gse_orient(fixed, !isdual(problem.original[child]))
         old_spaces[child] = only(domain(basis))
-        frame, pieces[child], complement_norms[child] = _gse_provisional(
-            basis, opened[2:end], _gse_declared(problem, child, false),
+        frame, complement_norms[child] = _gse_provisional(
+            basis, opened[2:end], problem.resolution[2:end],
+            _gse_declared(problem, child, false),
             min(max_add, trunc.maxdim - dim(problem.original[child]));
             trunc, atol, rtol)
         spaces[child] = _gse_bond_space(problem, child, frame, false)
@@ -814,8 +898,9 @@ function _gse_select_parents(problem::_GSEProblem; trunc, max_add, atol, rtol)
             down[i][child] = _gse_push(problem.canonical[i][child], links[child][i])
         end
     end
-    return (; upward=false, spaces, complement_norms, frames, coframes, pieces, old_spaces,
-            links, down)
+    near = _GSEFrames(frames, coframes)
+    return (; upward=false, spaces, complement_norms, columns=coframes, near, old_spaces,
+            links)
 end
 
 "Nodes in a subtree that has a sibling."
@@ -842,7 +927,8 @@ function _gse_joint_frames(problem::_GSEProblem)
         needed[n] || continue
         lifted = [_gse_lift(state[n], maps, t, n)
                   for (state, maps) in zip(problem.canonical, up)]
-        found, _ = _gse_complement(lifted[1], lifted[2:end])
+        found, _ = _gse_complement(lifted[1], lifted[2:end],
+            [_gse_resolution(Float64(norm(F))) for F in lifted[2:end]])
         frames[n] = found === nothing ? lifted[1] : _gse_extend(lifted[1], found[1])
         foreach((maps, F) -> maps[n] = frames[n]' * F, up, lifted)
     end
@@ -854,105 +940,214 @@ end
 # ---------------------------------------------------------------------------
 
 """
-Choose one frame per edge pointing to `target`, below it from the leaves up and
-then along the path from the root down. At the selecting end the selected
-directions come first. At the opposite end their *partners* do: what the
-ancillaries pair with the selected columns, those surviving the rank fit before
-the others, and only then what they pair with old state columns. Whatever else
-the full ancillaries offer comes last. `selection_errors` is the 2-norm over all
-ancillaries of the part along selected columns that the installed frame misses.
+Frames of the installed state, `frames[n]` at `n` opened toward `inward[n]`, and
+the vectors and bases seen from them. Family 1 is `selection.near`, family `i`
+is ancillary `i` (vector `i` of the problem). For family `f`, `links[f][n]` is
+its overlap with `frames[n]`, and `defects[f][n]` the Gram operator, on its bond,
+of the part outside the installed subtree behind `n`. The latter is summed from
+the residuals themselves, not as `1 - link' * link`, so small losses stay exact.
+"""
+struct _GSEInstallation
+    order::Vector{Int}
+    inward::Vector{Int}
+    families::Vector{_GSEFrames}
+    frames::Vector{Any}
+    links::Vector{Vector{Any}}
+    defects::Vector{Vector{Any}}
+end
+
+"Isometric tensor of a family at `n` toward its neighbour `to`, or `nothing`."
+function _gse_tensor(problem::_GSEProblem, family::_GSEFrames, n::Int, to::Int)
+    t = problem.topology
+    to == t.parent[n] && return family.up[n]
+    family.down[to] === nothing && return nothing
+    return _gse_uncoframe(family.down[to], problem.canonical[1][n], t, to)
+end
+
+"Record how every family is seen from the new frame at `n`."
+function _gse_record!(place::_GSEInstallation, problem::_GSEProblem, n::Int, frame)
+    t, to = problem.topology, place.inward[n]
+    place.frames[n] = frame
+    behind = [m for m in _gse_neighbours(t, n) if m != to]
+    for (family, links, defects) in zip(place.families, place.links, place.defects)
+        A = _gse_tensor(problem, family, n, to)
+        (A === nothing || any(m -> links[m] === nothing, behind)) && continue
+        gram = nothing
+        add!(G) = (gram = gram === nothing ? G : gram + G)
+        for m in behind
+            outside = _gse_open(_gse_attach(A, t, n, m, defects[m]), t, n, to)
+            add!(_gse_open(A, t, n, to)' * outside)
+            A = _gse_attach(A, t, n, m, links[m])
+        end
+        F = _gse_open(A, t, n, to)
+        residual = _bug_remove_frame(F, frame)
+        add!(residual' * residual)
+        links[n], defects[n] = frame' * F, gram
+    end
+    return place
+end
+
+"""
+The part of ancillary `i` along the columns `range` selected on `edge`, moved
+from the selecting end to the last node of `path`. Bonds behind a node are in
+installed coordinates; frames already installed along the way project it. With
+the path ending at the center, the norm lost is its distance from the manifold of
+the installed state. Returns the tensor at the last node, with the leg toward
+`skip` left in its own coordinates, and the norm lost.
+"""
+function _gse_carry(place::_GSEInstallation, problem::_GSEProblem, selection,
+                    edge::Int, i::Int, range, path; skip::Int=0)
+    t = problem.topology
+    far = selection.upward ? t.parent[edge] : edge
+    # Beyond the edge the part has the frames of the ancillary, before it those
+    # in which the selection was made.
+    family(n) = (edge in path_between(t, t.root, n)) == selection.upward ? 1 : i
+    here = first(path)
+    columns = selection.columns[edge] * _gse_keep_rows(selection.links[edge][i], range)
+    A = selection.upward ? columns :
+        _gse_uncoframe(columns, problem.canonical[1][here], t, edge)
+    # Only nodes behind the last one are installed for certain: those from which
+    # the rest of the path points inward all the way.
+    behind = length(path)
+    while behind > 1 && place.inward[path[behind - 1]] == path[behind]
+        behind -= 1
+    end
+    lost = 0.0
+    previous = 0
+    for (k, n) in enumerate(path)
+        next = k < length(path) ? path[k + 1] : skip
+        if k >= behind
+            for m in _gse_neighbours(t, n)
+                (m == next || m == previous || place.inward[m] != n) && continue
+                f = family(m)
+                lost += max(real(dot(A, _gse_attach(A, t, n, m, place.defects[f][m]))), 0)
+                A = _gse_attach(A, t, n, m, place.links[f][m])
+            end
+        end
+        k == length(path) && break
+        F = _gse_open(A, t, n, next)
+        if k >= behind
+            lost += norm(_bug_remove_frame(F, place.frames[n]))^2
+            link = place.frames[n]' * F
+        else
+            _, link = left_orth(F)
+        end
+        A = _gse_attach(_gse_tensor(problem, place.families[family(next)], next, n),
+                        t, next, n, link)
+        previous = n
+    end
+    return A, sqrt(lost)
+end
+
+_gse_selecting_node(t::TreeTopology, selection, edge::Int) =
+    selection.upward ? edge : t.parent[edge]
+
+"""
+Choose one frame per edge pointing to `target`, from the far ends inward.
+
+At the selecting end of an edge the directions selected there that survived the
+rank fit come first, then those needed by surviving selections on the edges next
+to it. At the opposite end both kinds compete by weight: the *partners* of the
+edge's own selection, that is, what the ancillaries pair with it, and the
+directions in which selections on adjacent edges extend. For example, below a
+binary junction without a physical leg the parent side of one edge *is* the
+other subtree, so a direction selected for the one edge must be installed on the
+other. Then follow partners of selected directions that did not survive, partners
+of old state columns, and whatever else the full ancillaries offer.
 """
 function _gse_install(problem::_GSEProblem, selection, limits, target::Int; atol, rtol)
     t = problem.topology
     nodes = nnodes(t)
-    vectors = eachindex(problem.canonical)
-    path = path_between(t, t.root, target)
-    tensors = copy(problem.canonical[1].tensors)
+    ancillaries = 2:length(problem.canonical)
+    resolutions = problem.resolution[2:end]
+    order, inward = _gse_inward_order(t, target)
+    families = [selection.near;
+                [_GSEFrames(problem.canonical[i].tensors, problem.coframes[i])
+                 for i in ancillaries]]
+    empty_() = [Vector{Any}(nothing, nodes) for _ in families]
+    place = _GSEInstallation(order, inward, families, Vector{Any}(nothing, nodes),
+                             empty_(), empty_())
+    seed = problem.canonical[1]
+    tensors = copy(seed.tensors)
     completed = zeros(Int, nodes)
     embedding_errors = zeros(Float64, nodes)
-    up = [Vector{Any}(nothing, nodes) for _ in vectors]
-    # Coordinates of the provisional subtree frames in the installed ones.
-    provisional = Vector{Any}(nothing, nodes)
-    limit(child, upward) = q -> dim(limits[child], upward ? q : dual(q))
-    selection_errors = zeros(Float64, nodes)
-    missed(parts, frame) = foldl(
-        hypot, (Float64(norm(_bug_remove_frame(F, frame))) for F in parts); init=0.0)
-    # Selected column ranges of the provisional frame at the edge of `child`.
-    old_rank(child, q) = dim(selection.old_spaces[child], q)
-    surviving(child) = q -> (old_rank(child, q) + 1):limit(child, selection.upward)(q)
-    selected_range(child) = q -> (old_rank(child, q) + 1):typemax(Int)
+    seed_links = Vector{Any}(nothing, nodes)
+    fixed_link = nothing
 
-    for n in postorder(t)
-        n in path && continue
-        lifted = [_gse_lift(problem.canonical[i][n], up[i], t, n) for i in vectors]
-        if selection.upward
-            selected = Any[_gse_lift(F, provisional, t, n) for F in selection.pieces[n]]
-            groups = (selected,)
-        else
-            partners(range) = Any[
-                _gse_lift(_gse_push(problem.canonical[i][n],
-                                    _gse_keep_rows(selection.links[n][i], range)),
-                          up[i], t, n) for i in vectors[2:end]]
-            selected = partners(selected_range(n))
-            groups = (partners(surviving(n)), selected,
-                Any[_gse_lift(selection.down[i][n], up[i], t, n) for i in vectors[2:end]])
+    limit(edge, upward) = q -> dim(limits[edge], upward ? q : dual(q))
+    old_rank(edge) = q -> dim(selection.old_spaces[edge], q)
+    selected(edge) = q -> (old_rank(edge)(q) + 1):typemax(Int)
+    surviving(edge) = q -> (old_rank(edge)(q) + 1):limit(edge, selection.upward)(q)
+    survives(edge) = any(q -> !isempty(surviving(edge)(q)),
+                         sectors(only(domain(selection.columns[edge]))))
+
+    for n in order[1:(end - 1)]
+        to = inward[n]
+        upward = to == t.parent[n]
+        edge = upward ? n : to
+        # From the root to `target` the state is centered at `n`, elsewhere at
+        # the root.
+        centered = upward || n == t.root ? seed[n] :
+            _gse_push(seed[n], seed_links[t.parent[n]])
+        F = _gse_open(_gse_lift(centered, seed_links, t, n; skip=to), t, n, to)
+        basis = upward ? F :
+            _gse_state_coframe(problem, F, edge, seed_links, fixed_link)
+
+        part(e, range) = Any[
+            _gse_open(first(_gse_carry(place, problem, selection, e, i, range,
+                path_between(t, _gse_selecting_node(t, selection, e), n); skip=to)),
+                t, n, to) for i in ancillaries]
+        adjacent = [e for e in unique([t.children[n]; t.children[to]; n; to])
+                    if e != t.root && survives(e)]
+        function whole(i)
+            A = problem.canonical[i][n]
+            n == t.root || (A = A * problem.weight[i][n])
+            for m in _gse_neighbours(t, n)
+                m == to || (A = _gse_attach(A, t, n, m, place.links[i][m]))
+            end
+            return _gse_open(A, t, n, to)
         end
-        remaining = Any[lifted[i] * problem.weight[i][n] for i in vectors[2:end]]
-        frame, completed[n] = _gse_installed(
-            _gse_orient(lifted[1], isdual(problem.original[n])),
-            (groups..., remaining), _gse_declared(problem, n, true), limit(n, true);
+        first_groups = upward == selection.upward ?
+            (() -> [part(edge, surviving(edge))],
+             () -> [part(e, surviving(e)) for e in adjacent if e != edge]) :
+            (() -> [part(e, surviving(e)) for e in adjacent],)
+        frame, completed[edge] = _gse_installed(
+            _gse_orient(basis, isdual(problem.original[edge]) == upward),
+            (first_groups..., () -> [part(edge, selected(edge))],
+             () -> [part(edge, _ -> 1:typemax(Int))],
+             () -> [Any[whole(i) for i in ancillaries]]),
+            resolutions, _gse_declared(problem, edge, upward), limit(edge, upward);
             atol, rtol)
-        selection_errors[n] = missed(selected, frame)
-        foreach(i -> up[i][n] = frame' * lifted[i], vectors)
-        embedding_errors[n] = norm(problem.canonical[1]) *
-            norm(lifted[1] - frame * up[1][n])
-        selection.frames[n] === nothing ||
-            (provisional[n] = frame' * _gse_lift(selection.frames[n], provisional, t, n))
-        tensors[n] = frame
-    end
 
-    down = Any[problem.canonical[i][t.root] for i in vectors]
-    projected = selection.upward ? Any[selection.projected...] : Any[]
-    fixed_link = above = nothing
-    for (n, child) in zip(path, path[2:end])
-        open_leg(A, maps) = _gse_coframe(_gse_lift(A, maps, t, n; skip=child), t, child)
-        opened = [open_leg(down[i], up[i]) for i in vectors]
-        # Provisional parent-side columns, in the installed coordinates.
-        function transport(F)
-            A = _gse_uncoframe(F, problem.canonical[1][n], t, child)
-            return open_leg(n == t.root ? A : _gse_push(A, above), provisional)
-        end
-        if selection.upward
-            whole = Any[open_leg(A, provisional) for A in projected]
-            # The open leg is the dual of the provisional bond.
-            partners(range) = Any[_gse_keep_columns(F, q -> range(dual(q))) for F in whole]
-            selected = partners(selected_range(child))
-            groups = (partners(surviving(child)), selected, whole)
-        else
-            selected = Any[transport(F) for F in selection.pieces[child]]
-            groups = (selected,)
-        end
-        fixed = _gse_state_coframe(problem, opened[1], child, up[1], fixed_link)
-        frame, completed[child] = _gse_installed(
-            _gse_orient(fixed, !isdual(problem.original[child])),
-            (groups..., opened[2:end]), _gse_declared(problem, child, false),
-            limit(child, false); atol, rtol)
-        selection_errors[child] = missed(selected, frame)
-        embedding_errors[child] = norm(opened[1] - frame * (frame' * opened[1]))
-        tensors[n] = _gse_uncoframe(frame, problem.canonical[1][n], t, child)
-        if selection.upward
-            projected = Any[_gse_push(selection.frames[child], frame' * F)
-                            for F in whole]
-        else
-            above = frame' * transport(selection.coframes[child])
-        end
-        fixed_link = frame' * fixed
-        down = Any[_gse_push(problem.canonical[i][child], frame' * opened[i])
-                   for i in vectors]
+        seed_links[n] = frame' * F
+        embedding_errors[edge] = (upward ? norm(seed) : 1) *
+            norm(F - frame * seed_links[n])
+        upward || (fixed_link = frame' * basis)
+        tensors[n] = upward ? frame : _gse_uncoframe(frame, seed[n], t, to)
+        _gse_record!(place, problem, n, frame)
     end
-    tensors[target] = _gse_lift(down[1], up[1], t, target)
-    return (; state=TTNS(t, tensors, target), completed, embedding_errors,
-            selection_errors)
+    centered = target == t.root ? seed[target] :
+        _gse_push(seed[target], seed_links[t.parent[target]])
+    tensors[target] = _gse_lift(centered, seed_links, t, target)
+    return (; state=TTNS(t, tensors, target), completed, embedding_errors, place)
+end
+
+"Distance of the ancillaries' parts selected on every edge from the installed manifold."
+function _gse_selection_errors(problem::_GSEProblem, selection, installed)
+    t = problem.topology
+    errors = zeros(Float64, nnodes(t))
+    for (edge, _) in edges(t)
+        old = selection.old_spaces[edge]
+        old == only(domain(selection.columns[edge])) && continue
+        path = path_between(t, _gse_selecting_node(t, selection, edge),
+                            center(installed.state))
+        for i in 2:length(problem.canonical)
+            _, lost = _gse_carry(installed.place, problem, selection, edge, i,
+                                 q -> (dim(old, q) + 1):typemax(Int), path)
+            errors[edge] = hypot(errors[edge], lost)
+        end
+    end
+    return errors
 end
 
 """

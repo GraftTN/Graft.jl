@@ -7,7 +7,7 @@ these types, nothing here contracts environments).
 """
 module Networks
 
-using LinearAlgebra: Hermitian, axpy!, diag, eigen!
+using LinearAlgebra: Hermitian, axpy!, diag, dot, eigen!, svdvals
 using ..Backend
 using ..Backend: SpaceMismatch, scalartype, spacetype
 using ..Trees
