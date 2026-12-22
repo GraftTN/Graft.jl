@@ -165,6 +165,7 @@ include("p4_pp_lbo_thermal.jl")
 include("direct_krylov_bootstrap.jl")
 include("siam_handoff_fixture.jl")
 include("adaptive_krylov.jl")
+include("krylov_comparison.jl")
 
 @graft_testset "Parallel helpers" begin
     out = zeros(Int, 8)

@@ -25,6 +25,7 @@ isdefined(@__MODULE__, Symbol("@graft_testset")) || include("test_harness.jl")
     @test norm(to_dense(psi) - opening) <= 1e-10 * max(1, norm(opening))
 
     gse = TDVP1_GSE(; ancillary_shift=0.25, ancillary_order=1,
+        zip_maxdim=2, memory_cap_bytes=16 * 1024^2,
         ancillary_trunc=TruncationScheme(maxdim=2), trunc=TruncationScheme(maxdim=2),
         max_add=1, krylovdim=8, verbose=false)
     step!(gse, psi, H, z2)
