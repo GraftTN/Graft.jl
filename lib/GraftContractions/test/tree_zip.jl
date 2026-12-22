@@ -89,6 +89,46 @@ function check_operator_gauge(T)
     @test norm(sandwich_matrix(prepared.operator, basis) - reference) <= ZIP_TOL
 end
 
+function check_operator_null_channels(T)
+    t = mps_topology(4)
+    spin = spin_ops(; elt=T)
+    phys = Dict(site => spin.P for site in t.ids)
+    plus = product_ttns(T, t, Dict(site => T[1, 1] / sqrt(2) for site in t.ids))
+    X = [SiteOp(Symbol(:site, i), :X, spin.X) for i in 1:4]
+    terms = OpSum()
+    for i in 1:3
+        terms += Term(-1.0, X[i], X[i + 1])
+    end
+    for op in X
+        terms += Term(-0.7, op)
+    end
+    leaf = nodeindex(t, :site1)
+    for shift in (0.0, 5.8)
+        shifted = iszero(shift) ? terms : terms + Term(shift, SiteOp(:site1, :I, spin.I))
+        H = ttno_from_opsum(shifted, t, phys; elt=T, hermitian=true)
+        prepared = ZipOperator(H; memory_cap_bytes=ZIP_MEMORY_CAP)
+        # The local field and the nearest-neighbor term both use X. There
+        # are three incoming channels, but only I and X span the leaf.
+        @test dim(virtualspace(H, leaf)) == 3
+        @test dim(virtualspace(prepared.operator, leaf)) == 2
+        removed = sum(dim(virtualspace(H, n)) - dim(virtualspace(prepared.operator, n))
+                      for n in eachindex(t.ids) if n != t.root)
+        @test prepared.dropped_channels == removed > 0
+        reference = to_dense(H)
+        @test 0 <= prepared.dropped_norm <= 1e-12 * norm(reference)
+        @test norm(to_dense(prepared.operator) - reference) <= 1e-12 * norm(reference)
+
+        # H|++++⟩ = (shift - 5.8)|++++⟩. A null QR completion must not
+        # turn this zero projected residual into a clipped GK proposal.
+        trial, report = zip_compress(((one(T), prepared, plus), (T(5.8 - shift), nothing, plus));
+            metrics=zip_exterior_metrics, zip_maxdim=1, trunc=TruncationScheme(maxdim=1),
+            memory_cap_bytes=ZIP_MEMORY_CAP)
+        @test norm(trial) <= ZIP_TOL
+        @test all(c -> !c.range_clipped, report.cuts)
+        @test report.exterior_contractions == 0
+    end
+end
+
 function graded_comb_fixture(T)
     topo = TreeTopology(:a, [:a => :b, :a => :c, :b => :d])
     fermion = fermion_ops_z2(; elt=T)
@@ -193,6 +233,12 @@ function check_projected_residual(T)
     @test norm(categorical_coordinates(result) - target) <= ZIP_TOL * max(1, norm(target))
     @test all(dim(virtualspace(result, child)) == 1 for child in eachindex(result.topo.parent)
               if result.topo.parent[child] != 0)
+
+    plus = product_ttns(T, state.topo, Dict(site => T[1, 1] / sqrt(2) for site in JUNCTION_SITES))
+    trial, report = zip_compress(((one(T), prepared, plus), (T(-3), nothing, plus));
+        metrics=zip_exterior_metrics, zip_maxdim=1, trunc=TruncationScheme(maxdim=1),
+        memory_cap_bytes=ZIP_MEMORY_CAP)
+    @test norm(trial) <= ZIP_TOL && all(c -> !c.range_clipped, report.cuts)
 end
 
 function check_clipped_action(T)
@@ -368,6 +414,7 @@ end
 
 @testset "Tree zip ($T)" for T in (Float64, ComplexF64)
     @testset "Dual operator bond preserves direct sandwiches" check_operator_gauge(T)
+    @testset "Null operator channels on a product eigenseed" check_operator_null_channels(T)
     @testset "Lossless diagnostics across seeds" check_lossless(T)
     @testset "Unclipped sums" begin
         check_unclipped(T)

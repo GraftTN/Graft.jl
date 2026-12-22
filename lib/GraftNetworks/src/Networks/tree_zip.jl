@@ -1,21 +1,33 @@
 """
     ZipOperator(H::TTNO; memory_cap_bytes::Int)
 
-Prepare a read-only copy of `H` by exact tree QR with both physical legs
-on the row side. Reuse it for every action in one fixed-H build. The
-caller keeps the original gauge. `storage_bytes` is the retained payload;
-`peak_bytes` estimates peak storage during preparation, not process RSS.
+Prepare a read-only copy of `H` by tree QR with both physical legs on
+the row side. A sector SVD of each QR link removes numerical null
+directions before absorption. For an m-by-n local unfolding `A`, discard
+singular values below `max(m,n) * eps(real(T)) * norm(A)` (and exact zeros).
+The scale is local to the operator, independent of the state and zip rank.
+
+Reuse the result for every action in one fixed-H build. The caller keeps
+the original gauge. `storage_bytes` is the retained payload; `peak_bytes`
+estimates peak storage during preparation, not process RSS. `dropped_channels`
+counts removed bond dimensions across edges, including structural zeros.
+`dropped_norm` is the root-sum-square of local discarded singular values,
+not a global operator error bound.
 """
 struct ZipOperator{S<:ElementarySpace,T<:Number}
     operator::TTNO{S,T}
     storage_bytes::Int
     peak_bytes::Int
+    dropped_channels::Int
+    dropped_norm::Float64
 
     function ZipOperator(H::TTNO{S,T}; memory_cap_bytes::Int) where {S,T}
         t = topology(H)
         stored = sum(_zip_bytes, H.tensors)
         peak = _zip_admit(t, t.root, :operator_copy, stored, memory_cap_bytes)
         work = TTNO(t, copy.(H.tensors); ishermitian=ishermitian(H))
+        dropped_channels = 0
+        dropped_norm = 0.0
         for n in postorder(t)
             n == t.root && continue
             p = t.parent[n]
@@ -24,13 +36,28 @@ struct ZipOperator{S<:ElementarySpace,T<:Number}
             peak = max(peak, _zip_admit(t, n, :operator_qr,
                                          stored + scratch, memory_cap_bytes))
             original = work[n]
-            Q, link = left_orth(_compression_unfold(original); alg=:qr)
+            A = _compression_unfold(original)
+            Q, link = left_orth(A; alg=:qr)
+            # QR alone completes a deficient range with arbitrary isometries.
+            # Reveal its rank on the smaller link (same singular values as A).
+            scratch = 3 * _zip_bytes(A) + 10 * _zip_bytes(link)
+            peak = max(peak, _zip_admit(t, n, :operator_svd,
+                                         stored + scratch, memory_cap_bytes))
+            scheme = _numerical_zero_scheme(Float64(_zip_rank_tolerance(A)))
+            U, Σ, Vh, tail = split_svd_with_error(link, scheme)
+            if dim(domain(U)) < dim(domain(Q))
+                Q = Q * U
+                link = Σ * Vh
+            end
+            dropped_channels += dim(domain(A)) - dim(domain(Q))
+            dropped_norm = hypot(dropped_norm, Float64(tail))
             work.tensors[n] = _restore_compression_unfold(Q, original)
             # Preserve the raw sandwich when QR turns a dual TTNO edge
             # primal. The bend belongs on the detached link exactly once.
             _absorb_compression_factor!(work, n, pivotal_link(link))
         end
-        return new{S,T}(work, Int(sum(_zip_bytes, work.tensors)), peak)
+        return new{S,T}(work, Int(sum(_zip_bytes, work.tensors)), peak,
+                        dropped_channels, dropped_norm)
     end
 end
 
@@ -283,6 +310,9 @@ function _zip_root(maps, terms, reference)
     return root
 end
 
+_zip_rank_tolerance(A) =
+    max(dim(codomain(A)), dim(domain(A))) * eps(real(scalartype(A))) * norm(A)
+
 # A structural dimension bound often settles this without an SVD. For a
 # wider panel, distinguish numerical null columns (e.g. duplicate sources)
 # from a resolved tail. Only the latter needs the exterior-weighted SVD.
@@ -291,9 +321,7 @@ function _zip_direct_span(panel, cap)
         return first(left_orth(panel; alg=:qr))
     end
     U, _, _, tail = split_svd_with_error(panel, TruncationScheme(; maxdim=cap))
-    tolerance = max(dim(codomain(panel)), dim(domain(panel))) *
-                eps(real(scalartype(panel))) * norm(panel)
-    return tail <= tolerance ? U : nothing
+    return tail <= _zip_rank_tolerance(panel) ? U : nothing
 end
 
 function _zip_weighted_span(panel, G, cap, n, t)
