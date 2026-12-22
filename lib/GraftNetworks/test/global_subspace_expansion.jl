@@ -2,13 +2,13 @@ using Test
 using GraftFoundation: FermionParity, TensorMap, TreeTopology, TruncationScheme,
     U1Irrep, Vect, absorb_on_leg, binary_topology, block, blocks, childslot,
     codomain, dim, domain, dual, edges, id, left_orth, mps_topology, nchildren,
-    nnodes, norm, oneunit, postorder, sectors, star_topology, ⊠, ⊗, ←, ℂ
-using GraftNetworks: Networks, TTNS, bug_leg_frame, bug_truncate!, center,
+    nnodes, norm, oneunit, postorder, sectors, space, star_topology, ⊠, ⊗, ←, ℂ
+using GraftNetworks: Networks, TTNS, ZipMemoryError, bug_leg_frame, bug_truncate!, center,
     check_arrows, exact_linear_combination, global_subspace_expand!, hasphys,
     move_center!, topology, virtualspace
 using GraftTestUtils: canonicalize!, categorical_coordinates, product_ttns,
     random_ttns, to_dense
-using LinearAlgebra: I, qr, svd
+using LinearAlgebra: I, normalize, qr, svd
 using Random: Xoshiro
 
 function _gse_product_state(topo, occupations)
@@ -414,6 +414,167 @@ end
     end
 end
 
+@testset "small seed weight is state content, start=$start, target=$target" for
+        (start, target) in ((2, 1), (1, 2), (2, 2), (1, 1))
+    t = TreeTopology(:root, [:root => :L, :root => :R])
+    e, o = FermionParity(0), FermionParity(1)
+    V, W, C = Vect[FermionParity](e => 2), Vect[FermionParity](e => 1),
+        Vect[FermionParity](o => 1)
+    P, PL = Vect[FermionParity](o => 3), Vect[FermionParity](e => 3)
+    R = zeros(ComplexF64, V ← W)
+    block(R, e)[1, 1] = 1
+    other = product_ttns(ComplexF64, t, Dict(:root => P, :L => PL, :R => V),
+        Dict(:root => (o => 3), :L => (e => 3), :R => (e => 1)))
+    rng = Xoshiro(3)
+    for scale in (1, 1000), rotate in (false, true), reverse in (false, true)
+        values = scale .* [1, 1e-14]
+        # Rows of the root block: (L bond, R bond, physical), L fastest.
+        A, L = zeros(ComplexF64, V ⊗ W ⊗ P ← C), zeros(ComplexF64, PL ← V)
+        on_root, on_leaf = start == 1 ? (values, [1, 1]) : ([1, 1], values)
+        block(A, o)[1, 1], block(A, o)[4, 1] = on_root
+        block(L, e)[1, 1], block(L, e)[2, 2] = on_leaf
+        if rotate
+            Q = Matrix(qr(randn(rng, ComplexF64, 2, 2)).Q)
+            G = zeros(ComplexF64, V ← V)
+            block(G, e) .= Q
+            A, L = absorb_on_leg(A, G, 1), L * G'
+        end
+        seed = TTNS(t, [A, L, R], start)
+        before = categorical_coordinates(seed)
+        _, report = global_subspace_expand!(
+            seed, [other]; reverse, max_add=0, target)
+        @test norm(categorical_coordinates(seed) - before) < 1e-12
+        @test report.state_embedding_error < 1e-12
+        @test all(edge.arbitrary_completions == 0 for edge in report.edges)
+        # Both Schmidt vectors, built without the network, stay representable.
+        manifold = _gse_manifold(seed)
+        for k in 1:2
+            schmidt = product_ttns(ComplexF64, t, Dict(:root => P, :L => PL, :R => V),
+                Dict(:root => (o => k), :L => (e => k), :R => (e => 1)))
+            # Rounding of the rotated input alone turns the weak vector by about
+            # eps / 1e-14, a few percent.
+            @test _gse_distance(manifold, vec(categorical_coordinates(schmidt))) <
+                (rotate ? 0.3 : 1e-12)
+        end
+    end
+end
+
+@testset "the opposite end keeps partners of newly selected columns" begin
+    t = TreeTopology(:root, [:root => :A, :root => :B])
+    dims = Dict(:root => 3, :A => 3, :B => 3)
+    product(r, a, b, amplitude) =
+        _gse_basis_product(t, amplitude, Dict(:root => r, :A => a, :B => b), dims)
+    sources = [product(1, 2, 1, 2), product(3, 3, 1, 1)]
+    # Dense selection across A: rows (B, root), columns A.
+    vector(r, a, b) = [x == a && y == b && z == r for y in 1:3, z in 1:3, x in 1:3]
+    unfold(x) = reshape(ComplexF64.(x), 9, 3)
+    seed = unfold(vector(1, 1, 1))
+    dense = [2 * unfold(vector(1, 2, 1)), unfold(vector(3, 3, 1))]
+    B = svd(seed).U[:, 1:1]
+    selected = svd(reduce(hcat, [M - B * (B' * M) for M in dense]))
+    @test selected.S[1] ≈ 1 && selected.S[2] < 1e-14
+    partner = normalize(dense[2]' * selected.U[:, 1])
+    for target in (1, 2, 3)
+        state = product(1, 1, 1, 1)
+        _, report = global_subspace_expand!(
+            state, sources; reverse=true, max_add=1, target)
+        across_A = report.edges[1]
+        @test across_A.rank_after == 2
+        if target == 1
+            frame = convert(Array, state[2])
+            @test norm(partner - frame * (frame' * partner)) < 1e-13
+        end
+        @test report.ancillary_projection_errors ≈ [target == 2 ? 0 : 2, 0] atol = 1e-13
+        @test all(edge.selection_error < 1e-13 for edge in report.edges)
+    end
+    # Two partners compete for the one place their common column provides.
+    state = product(1, 1, 1, 1)
+    _, report = global_subspace_expand!(state,
+        [product(3, 2, 1, 2), product(3, 3, 1, 1)]; reverse=true, max_add=1)
+    across_A = report.edges[1]
+    @test across_A.capacity_loss == across_A.reselection_loss == 0
+    @test across_A.selection_error ≈ 1
+    @test report.ancillary_projection_errors ≈ [0, 1] atol = 1e-13
+end
+
+@testset "independent sources of very different norm, reverse=$reverse" for reverse in (false, true)
+    t = mps_topology(2)
+    rng = Xoshiro(11)
+    # Generic orthonormal local bases, so nothing is aligned with the axes.
+    left, right = (Matrix(qr(randn(rng, ComplexF64, 5, 5)).Q) for _ in 1:2)
+    corner(k, amplitude) = begin
+        state = product_ttns(ComplexF64, t,
+            Dict(:site1 => left[:, k], :site2 => right[:, k]))
+        state.tensors[t.root] *= amplitude
+        state
+    end
+    unit(k) = vec(categorical_coordinates(corner(k, 1)))
+    for target in 1:2, amplitudes in ((1e15, 1), (1, 1e15), (1e15, 1e8, 1))
+        sources = [corner(k + 1, a) for (k, a) in enumerate(amplitudes)]
+        # An exact copy must not turn into a roundoff direction.
+        push!(sources, corner(2, amplitudes[1] / 3))
+        state = corner(1, 1)
+        _, report = global_subspace_expand!(state, sources;
+            reverse, target, max_add=4, atol=0.0, rtol=0.0)
+        @test only(report.edges).rank_added == length(amplitudes)
+        manifold = _gse_manifold(state)
+        @test all(_gse_distance(manifold, unit(k + 1)) < 1e-9
+                  for k in eachindex(amplitudes))
+        @test all(lost < 1e-9 * max(1, norm(source)) for (lost, source) in
+                  zip(report.ancillary_projection_errors, sources))
+    end
+end
+
+@testset "planned memory bounds the stored payload, reverse=$reverse" for reverse in (false, true)
+    rng = Xoshiro(20261223)
+    seed = _gse_graded_state(rng, 2)
+    bug_truncate!(seed, TruncationScheme(maxdim=3))
+    sources = [_gse_graded_state(rng, 1), _gse_graded_state(rng, 2)]
+    t = topology(seed)
+    options = (; reverse, trunc=TruncationScheme(maxdim=7), max_add=2)
+    state = copy(seed)
+    _, report = global_subspace_expand!(state, sources; options...)
+    memory = report.memory
+    @test memory.peak_bytes == memory.source_copy_bytes + memory.joint_frame_bytes +
+        memory.selection_bytes + memory.installation_bytes + memory.workspace_bytes
+    @test (memory.joint_frame_bytes > 0) == reverse
+
+    payload(x) = x === nothing ? 0 : x isa TensorMap ? 16 * dim(space(x)) :
+        x isa AbstractVector && !(eltype(x) <: Number) ? sum(payload, x; init=0) : 0
+    original = [virtualspace(seed, n) for n in 1:nnodes(t)]
+    problem = Networks._gse_problem(seed, sources, original)
+    select = reverse ? Networks._gse_select_parents : Networks._gse_select_children
+    policy = (; trunc=options.trunc, max_add=options.max_add, atol=1e-12, rtol=1e-10)
+    selection = select(problem; policy...)
+    @test sum(x -> payload(x.tensors), problem.canonical) +
+        payload(problem.weight) <= memory.source_copy_bytes
+    if reverse
+        frames, up = Networks._gse_joint_frames(problem)
+        @test 0 < payload(frames) + payload(up) <= memory.joint_frame_bytes
+        @test payload(selection.coframes) + payload(selection.pieces) +
+            payload(selection.links) + payload(selection.down) <= memory.selection_bytes
+    else
+        @test payload(selection.frames) + payload(selection.pieces) +
+            payload(selection.projected) <= memory.selection_bytes
+    end
+    @test payload(state.tensors) <= memory.installation_bytes
+
+    tensors, gauge = copy(seed.tensors), center(seed)
+    refused = try
+        global_subspace_expand!(seed, sources;
+            memory_cap_bytes=memory.peak_bytes - 1, options...)
+        nothing
+    catch error
+        error
+    end
+    @test refused isa ZipMemoryError && refused.stage === :gse_sweep
+    @test refused.requested_bytes == memory.peak_bytes
+    @test all(seed[n] === tensors[n] for n in 1:nnodes(t)) && center(seed) == gauge
+    global_subspace_expand!(seed, sources;
+        memory_cap_bytes=memory.peak_bytes, options...)
+    @test norm(categorical_coordinates(seed) - categorical_coordinates(state)) < 1e-12
+end
+
 @testset "a change confined to one branch adds nothing across its edge" begin
     t = TreeTopology(:root, [:root => :A, :root => :B])
     dims = Dict(:root => 2, :A => 2, :B => 2)
@@ -447,7 +608,10 @@ end
             max_add=2, trunc=TruncationScheme(maxdim=3))
         @test [edge.rank_after for edge in report.edges] == [2, 2]
         @test report.capacity_loss == 1 && report.reselection_loss == 0
-        @test report.ancillary_projection_errors ≈ [0, target == 2 ? 0 : 1] atol = 1e-14
+        # In reverse the only new parent-side column on the left edge belongs to
+        # the second source, so its partner takes the one place on the left.
+        expected = target == 2 ? [0, 0] : reverse ? [2, 0] : [0, 1]
+        @test report.ancillary_projection_errors ≈ expected atol = 1e-14
         @test _gse_endpoint_ranks_fit(state)
     end
 end

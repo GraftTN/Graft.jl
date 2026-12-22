@@ -91,7 +91,7 @@ struct ZipMemoryError <: Exception
 end
 
 function Base.showerror(io::IO, e::ZipMemoryError)
-    print(io, "tree zip at ", e.node, " (", e.stage, ") requires ",
+    print(io, "tree operation at ", e.node, " (", e.stage, ") requires ",
           e.requested_bytes, " bytes, exceeding memory_cap_bytes=", e.memory_cap_bytes)
 end
 

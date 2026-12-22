@@ -6,7 +6,9 @@ Ranks describe the installed bond. Of the `rank_tentative` selected directions,
 cannot hold them, and `reselection_loss` because the installed frame, which
 points to the promised center, had no direction left for them.
 `arbitrary_completions` counts zero-weight columns of the input rank that the
-ancillaries could not determine. `selected_from` is the end (`:child` or
+ancillaries could not determine. `selection_error` is the 2-norm over all
+ancillaries of their part along the selected directions that the installed frame
+misses; it can be nonzero without any rank loss. `selected_from` is the end (`:child` or
 `:parent`) at which directions were selected, `direction` the orientation of
 the selection. `ancillary_projection_error` is the largest ancillary 2-norm lost at
 this edge; compare it with `ancillary_complement_norm`, the largest ancillary
@@ -25,6 +27,7 @@ struct GlobalSubspaceEdgeInfo
     capacity_loss::Int
     reselection_loss::Int
     arbitrary_completions::Int
+    selection_error::Float64
     ancillary_complement_norm::Float64
 end
 
@@ -35,7 +38,8 @@ the installed bonds; the compression error made while generating an ancillary
 is reported separately in `GSEInfo.ancillary_compression`.
 `target` is the node where the orthogonality center was left. The rank losses
 are sums over edges, `state_embedding_error` bounds the 2-norm change of the
-state, and `sweeps` counts installation sweeps.
+state, `sweeps` counts installation sweeps, and `memory` is the planned payload
+of the enrichment sweeps.
 """
 struct GlobalSubspaceExpansionInfo
     reverse::Bool
@@ -47,6 +51,7 @@ struct GlobalSubspaceExpansionInfo
     capacity_loss::Int
     reselection_loss::Int
     sweeps::Int
+    memory::GSEMemoryEstimate
 end
 
 """
@@ -59,9 +64,13 @@ zip residual under `zip_maxdim`, then the canonical sweep under
 there, never zero. What the installed bonds then cannot hold is reported
 separately in `expansion`.
 
+`action_count` counts applications of `H`: zero when the shift is zero, in which
+case the operator is not prepared either.
+
 The memory fields are payload sizes held outside the per-compression workspace
 estimate in `ancillary_compression[n].memory`: the prepared operator, its peak
-during preparation, and all stored auxiliaries. They are not process RSS.
+during preparation, and all stored auxiliaries. The enrichment sweeps are
+estimated in `expansion.memory`. None of these is process RSS.
 """
 struct GSEInfo{S<:Number}
     ancillary_order::Int
@@ -103,9 +112,10 @@ product or block sum of the whole tree is formed. `zip_maxdim` caps the working
 rank of the zip and must be at least `ancillary_trunc.maxdim`, the retained rank
 of an auxiliary. Neither limits the directions admitted into the state, which
 `max_add` and `trunc` control. `memory_cap_bytes` bounds the estimated workspace
-of the operator preparation and of each compression separately. A larger request
-raises `ZipMemoryError`; ranks are never lowered to fit. The cap does not cover
-the stored auxiliaries, the enrichment sweeps, or TDVP1.
+of the operator preparation, of each compression, and of the enrichment sweeps
+separately, each before it allocates. A larger request raises `ZipMemoryError`;
+ranks are never lowered to fit. The cap does not cover the stored auxiliaries,
+which `GSEInfo.ancillary_bytes` reports, or TDVP1.
 
 `krylovdim` is the local exponential dimension of TDVP1. The entire enrichment
 and propagation are staged on a copy of the state and committed only after both
@@ -175,6 +185,7 @@ function _gse_enrich_staged!(ev::TDVP1_GSE, psi::TTNS, H::TTNO, target::Int)
         atol=ev.enrichment_atol,
         rtol=ev.enrichment_rtol,
         reverse=ev.reverse,
+        memory_cap_bytes=ev.memory_cap_bytes,
     )
     enrichment_seconds = (time_ns() - enrichment_started) / 1.0e9
     expansion = _gse_expansion_info(topology(psi), raw_report)
@@ -182,10 +193,10 @@ function _gse_enrich_staged!(ev::TDVP1_GSE, psi::TTNS, H::TTNO, target::Int)
     info = GSEInfo(
         ev.ancillary_order,
         ev.ancillary_shift,
-        ev.ancillary_order,
+        prepared === nothing ? 0 : ev.ancillary_order,
         compression,
-        prepared.storage_bytes,
-        prepared.peak_bytes,
+        prepared === nothing ? 0 : prepared.storage_bytes,
+        prepared === nothing ? 0 : prepared.peak_bytes,
         sum(_gse_payload_bytes, ancillaries),
         expansion,
         initial_bonds,
@@ -296,13 +307,17 @@ _gse_finite(value::Number) = isfinite(real(value)) && isfinite(imag(value))
 function _gse_ancillaries(ev::TDVP1_GSE, psi::TTNS, H::TTNO)
     T = eltype(psi)
     shift = convert(T, ev.ancillary_shift)
-    prepared = ZipOperator(H; memory_cap_bytes=ev.memory_cap_bytes)
+    # Without a shift the recurrence never applies the operator.
+    prepared = iszero(shift) ? nothing :
+        ZipOperator(H; memory_cap_bytes=ev.memory_cap_bytes)
     current = psi
     ancillaries = TTNS[]
     reports = ZipReport[]
     for _ in 1:ev.ancillary_order
+        identity_term = (one(T), nothing, current)
         current, report = zip_compress(
-            ((one(T), nothing, current), (-shift, prepared, current));
+            prepared === nothing ? (identity_term,) :
+                (identity_term, (-shift, prepared, current));
             metrics=zip_exterior_metrics,
             zip_maxdim=ev.zip_maxdim,
             trunc=ev.ancillary_trunc,
@@ -332,6 +347,7 @@ function _gse_expansion_info(t::TreeTopology, report)
             edge.capacity_loss,
             edge.reselection_loss,
             edge.arbitrary_completions,
+            edge.selection_error,
             edge.ancillary_complement_norm,
         )
         for edge in report.edges
@@ -346,6 +362,7 @@ function _gse_expansion_info(t::TreeTopology, report)
         report.capacity_loss,
         report.reselection_loss,
         report.sweeps,
+        report.memory,
     )
 end
 

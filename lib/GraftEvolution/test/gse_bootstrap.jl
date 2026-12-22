@@ -162,6 +162,33 @@ end
     end
 end
 
+@testset "a zero shift applies and prepares no operator" begin
+    state, operator, _ = _gse_fixture()
+    initial = to_dense(state)
+    evolver = _paper_gse(; ancillary_order=3, ancillary_shift=0.0)
+    _, info = gse_enrich!(evolver, state, operator)
+    @test info.ancillary_order == length(info.ancillary_compression) == 3
+    @test info.action_count == info.operator_bytes == info.operator_peak_bytes == 0
+    @test all(edge.rank_added == 0 for edge in info.expansion.edges)
+    @test norm(to_dense(state) - initial) < 1e-14
+end
+
+@testset "a refused enrichment sweep leaves the state intact" begin
+    state, operator, _ = _gse_fixture()
+    probe = _paper_gse()
+    _, info = gse_enrich!(probe, copy(state), operator)
+    memory = info.expansion.memory
+    @test memory.memory_cap_bytes == probe.memory_cap_bytes
+    earlier = maximum(r -> r.memory.peak_bytes, info.ancillary_compression;
+                      init=info.operator_peak_bytes)
+    @test earlier < memory.peak_bytes
+    tensors, gauge = copy(state.tensors), center(state)
+    evolver = _paper_gse(memory_cap_bytes=memory.peak_bytes - 1)
+    @test_throws "gse_sweep" gse_enrich!(evolver, state, operator)
+    @test all(state[n] === tensors[n] for n in eachindex(tensors))
+    @test center(state) == gauge && evolver.last_info === nothing
+end
+
 # A chain, a junction without a physical leg, and a graded tree with a dual leg.
 function _recurrence_fixture(kind, ::Type{T}) where {T}
     if kind === :graded
