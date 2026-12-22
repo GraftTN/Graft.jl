@@ -4,7 +4,8 @@ using Test
 using Random: Xoshiro
 using GraftFoundation: TensorMap, TreeTopology, TruncationScheme, absorb_on_leg,
     childslot, dim, dual, flip, id, mps_topology, nodeindex, norm, numind, ⊗, ←, ℂ
-using GraftNetworks: TTNS, ZipOperator, virtualspace, zip_compress
+using GraftNetworks: TTNS, ZipOperator, ZipMemoryError, center, check_arrows,
+    move_center!, virtualspace, zip_compress
 using GraftContractions: zip_exterior_metrics
 using GraftSymbolic: OpSum, SiteOp, Term, fermion_ops_z2, spin_ops
 using GraftTestUtils: categorical_coordinates, product_ttns, random_ttns, to_dense
@@ -155,6 +156,77 @@ function check_projected_residual(T)
               if result.topo.parent[child] != 0)
 end
 
+function check_clipped_action(T)
+    (; state, other, operator) = graded_comb_fixture(T)
+    op = ZipOperator(operator; memory_cap_bytes=ZIP_MEMORY_CAP)
+    β = T <: Real ? T(-0.6) : T(-0.6 + 0.4im)
+    target = to_dense(operator) * categorical_coordinates(state) +
+             β * categorical_coordinates(other)
+    out, r = zip_compress(((β, nothing, other), (one(T), op, state));
+        metrics=zip_exterior_metrics, zip_maxdim=1, trunc=TruncationScheme(maxdim=1),
+        memory_cap_bytes=ZIP_MEMORY_CAP)
+    first_cut = first(r.cuts)
+    @test first_cut.child == nodeindex(state.topo, :d)
+    @test first_cut.range_clipped && first_cut.discarded_raw_channels > 0
+    # :d is last in the dense site order. Its two parity sectors have
+    # orthogonal exteriors, so their norms are the Schmidt values.
+    halves = reshape(target, :, 2)
+    tail = min(norm(halves[:, 1]), norm(halves[:, 2]))
+    @test !first_cut.tail_unresolved
+    @test abs(first_cut.weighted_tail_norm - tail) <= ZIP_TOL * max(1, norm(target))
+    @test r.sweep_discarded_bound == 0
+    @test !r.target_unresolved && !r.zip_loss_unresolved
+    @test r.zip_loss_sq > 0
+    @test abs(r.target_norm_sq - norm(target)^2) <= ZIP_TOL * max(1, norm(target)^2)
+    @test abs(r.zip_residual_norm - norm(target - categorical_coordinates(out))) <=
+        ZIP_TOL * max(1, norm(target))
+    @test r.sibling_contractions > 0 && r.exterior_contractions > 0
+    @test 0 < r.memory.peak_double_layer_bytes <= r.memory.peak_bytes <= ZIP_MEMORY_CAP
+end
+
+function check_refusals(T)
+    (; state, operator) = shifted_product_fixture(T)
+    move_center!(state, :c)
+    original = copy(state)
+    original_H = copy.(operator.tensors)
+    @test_throws ZipMemoryError ZipOperator(operator; memory_cap_bytes=1)
+    op = ZipOperator(operator; memory_cap_bytes=ZIP_MEMORY_CAP)
+    prepared = copy.(op.operator.tensors)
+    terms = ((one(T), op, state), (T(-2), nothing, state))
+    config = (; metrics=zip_exterior_metrics, zip_maxdim=1, trunc=TruncationScheme(maxdim=1))
+    refusal = try
+        zip_compress(terms; config..., memory_cap_bytes=1)
+    catch e
+        e
+    end
+    @test refusal isa ZipMemoryError
+    @test refusal.node in state.topo.ids && refusal.requested_bytes > refusal.memory_cap_bytes
+    @test_throws "zip_maxdim >= trunc.maxdim" zip_compress(terms; config...,
+        trunc=TruncationScheme(maxdim=2), memory_cap_bytes=ZIP_MEMORY_CAP)
+    @test_throws "at most one" zip_compress((terms[1], terms[1]); config...,
+        memory_cap_bytes=ZIP_MEMORY_CAP)
+    @test center(state) == center(original) && state.tensors == original.tensors
+    @test operator.tensors == original_H && op.operator.tensors == prepared
+end
+
+function check_growth(T)
+    (; state, operator, target) = shifted_product_fixture(T)
+    op = ZipOperator(operator; memory_cap_bytes=ZIP_MEMORY_CAP)
+    terms = ((one(T), op, state), (zero(T), op, state))
+    out, r = zip_compress(terms; metrics=zip_exterior_metrics,
+        zip_maxdim=2, trunc=TruncationScheme(maxdim=2), memory_cap_bytes=ZIP_MEMORY_CAP)
+    @test all(c -> dim(virtualspace(state, c.child)) == 1 &&
+        c.retained_rank == dim(virtualspace(out, c.child)) == 2, r.cuts)
+    @test check_arrows(out) && center(out) == out.topo.root
+    @test norm(to_dense(out) - 2 * to_dense(state) - target) <= ZIP_TOL * sqrt(5)
+    @test r.target_norm_sq === r.zip_loss_sq === r.zip_residual_norm === nothing
+    @test r.memory.peak_double_layer_bytes == r.exterior_contractions == 0
+    _, swept = zip_compress(terms; metrics=zip_exterior_metrics,
+        zip_maxdim=2, trunc=TruncationScheme(maxdim=1), memory_cap_bytes=ZIP_MEMORY_CAP)
+    @test abs(swept.sweep_discarded_bound - 1) <= ZIP_TOL
+    @test sum(c -> c.sweep_discarded_norm, swept.cuts) == swept.sweep_discarded_bound
+end
+
 @testset "Tree zip ($T)" for T in (Float64, ComplexF64)
     @testset "Unclipped sums" begin
         check_unclipped(T)
@@ -165,6 +237,9 @@ end
     @testset "Rank-one projected residual" begin
         check_projected_residual(T)
     end
+    @testset "Graded clipped action and lost weight" check_clipped_action(T)
+    @testset "Allocation and input guards" check_refusals(T)
+    @testset "Rank growth and separate sweep loss" check_growth(T)
 end
 
 end # module TreeZipTests
