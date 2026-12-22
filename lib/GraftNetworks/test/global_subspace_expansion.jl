@@ -647,6 +647,93 @@ end
     end
 end
 
+@testset "replaced seed weight is bounded in total, one edge" begin
+    t = TreeTopology(:root, [:root => :L, :root => :R])
+    e, o = FermionParity(0), FermionParity(1)
+    even(n) = Vect[FermionParity](e => n)
+    odd(n) = Vect[FermionParity](o => n)
+    n = 129
+    # Each weight is below 16 eps of the norm and below 1e-13; together they are not.
+    weak = 27 * 2.0^-48
+    root = zeros(ComplexF64, even(n) ⊗ even(1) ⊗ odd(n) ← odd(1))
+    L, R = zeros(ComplexF64, even(n) ← even(n)), zeros(ComplexF64, even(2) ← even(1))
+    for k in 1:n
+        block(root, o)[k + (k - 1) * n, 1] = 1
+        block(L, e)[k, k] = k == 1 ? 32 : weak
+    end
+    block(R, e)[1, 1] = 1
+    other = product_ttns(ComplexF64, t, Dict(:root => odd(n), :L => even(n), :R => even(2)),
+        Dict(:root => (o => 1), :L => (e => 1), :R => (e => 1)))
+    # Only even charges on the leaves: plain matrices give the coordinates.
+    dense(s) = vec(block(s[2], e) * reshape(block(s[1], o), dim(virtualspace(s, 2)), n)) *
+        transpose(vec(block(s[3], e)))
+    before = dense(TTNS(t, [root, L, R], 2))
+    @test sqrt(n - 1) * weak > 1e-12
+    for target in 1:3, reverse in (false, true)
+        seed = TTNS(t, [root, L, R], 2)
+        _, report = global_subspace_expand!(seed, [other]; reverse, target, max_add=0,
+            trunc=TruncationScheme(maxdim=n))
+        @test norm(dense(seed) - before) < (target == 2 ? 1e-13 : 1.5e-13)
+        @test report.replaced_seed_norm <= 1e-13
+        # The budget has room for one such column.
+        target == 2 || @test report.replaced_seed_norm ≈ weak rtol = 1e-3
+        @test report.edges[1].rank_after == n
+        target == 2 || @test report.edges[1].arbitrary_completions >= n - 2
+        @test center(seed) == target && check_arrows(seed)
+    end
+end
+
+@testset "replaced seed weight is bounded in total, several edges" begin
+    # The input center is on :far and the target on :other, so columns are dropped
+    # on two edges on the way up and on one on the way down.
+    t = TreeTopology(:root, [:root => :near, :root => :other, :near => :far])
+    K = 40
+    d = K + 1
+    # norm * |0000> + weak * sum_k (|kk00> + |0kk0> + |00kk>) along the chain
+    # far, near, root, other: every bond has K Schmidt values `weak`.
+    function pairs(scale, weak)
+        w = weak / scale
+        far = other = Matrix{ComplexF64}(I, d, d)
+        near = zeros(ComplexF64, d, d, d) # (far, physical, up)
+        root = zeros(ComplexF64, d, d, d, 1) # (near, other, physical, charge)
+        near[1, 1, 1] = root[1, 1, 1, 1] = 1
+        for k in 2:d
+            near[k, k, 1] = w
+            near[1, k, k] = 1
+            root[k, 1, k, 1] = w
+            root[1, k, k, 1] = w
+        end
+        index(name) = findfirst(==(name), t.ids)
+        tensors = Vector{Any}(undef, 4)
+        tensors[index(:root)] = TensorMap(root * scale, ℂ^d ⊗ ℂ^d ⊗ ℂ^d ← ℂ^1)
+        tensors[index(:near)] = TensorMap(near, ℂ^d ⊗ ℂ^d ← ℂ^d)
+        tensors[index(:far)] = tensors[index(:other)] = TensorMap(far, ℂ^d ← ℂ^d)
+        state = canonicalize!(TTNS(t, [x for x in tensors], t.root))
+        return move_center!(state, index(:far)), index(:other)
+    end
+    unit = product_ttns(ComplexF64, t,
+        Dict(name => ComplexF64[k == 1 for k in 1:d] for name in t.ids))
+    for (scale, weak, all_replaced) in ((32, 9.5e-14, false), (32, 2e-14, false),
+                                        (1, 1e-15, true)), reverse in (false, true)
+        seed, target = pairs(scale, weak)
+        before = categorical_coordinates(seed)
+        _, report = global_subspace_expand!(seed, [unit]; reverse, target, max_add=0,
+            trunc=TruncationScheme(maxdim=d))
+        @test norm(categorical_coordinates(seed) - before) < (all_replaced ? 2e-14 : 1.5e-13)
+        @test all(edge.rank_after == d for edge in report.edges)
+        @test 0 < report.replaced_seed_norm <= 1e-13
+        total = sqrt(3K) * weak
+        if all_replaced
+            @test report.replaced_seed_norm ≈ total rtol = 0.2
+        else
+            # The budget is used up jointly, not once per edge.
+            @test total > 2e-13 && report.replaced_seed_norm > 0.8e-13
+            @test sum(edge.arbitrary_completions for edge in report.edges) >=
+                3K - floor(Int, (1e-13 / weak)^2 * 1.5)
+        end
+    end
+end
+
 @testset "nodes that only relabel a cut do not change the result, reverse=$reverse" for
         reverse in (false, true)
     plain = TreeTopology(:root, [:root => :left, :root => :right])

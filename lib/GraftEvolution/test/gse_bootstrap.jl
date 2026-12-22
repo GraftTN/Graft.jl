@@ -84,6 +84,7 @@ end
     @test [edge.rank_after for edge in info.expansion.edges] ==
         info.enriched_bond_dimensions
     @test info.expansion.sweeps >= 1
+    @test 0 <= info.expansion.replaced_seed_norm <= 1e-13
     @test info.expansion.capacity_loss ==
         sum(edge.rank_tentative - edge.rank_after
             for edge in info.expansion.edges)

@@ -40,7 +40,8 @@ the installed bonds; the compression error made while generating an ancillary
 is reported separately in `GSEInfo.ancillary_compression`.
 `target` is the node where the orthogonality center was left. The rank losses
 are sums over edges, `state_embedding_error` bounds the 2-norm change of the
-state, `sweeps` counts installation sweeps, and `memory` is the planned payload
+state, `replaced_seed_norm` is the part of it that was treated as zero weight
+and replaced (at most 1e-13 in total), `sweeps` counts installation sweeps, and `memory` is the planned payload
 of the enrichment sweeps.
 """
 struct GlobalSubspaceExpansionInfo
@@ -48,6 +49,7 @@ struct GlobalSubspaceExpansionInfo
     target::Symbol
     edges::Vector{GlobalSubspaceEdgeInfo}
     state_embedding_error::Float64
+    replaced_seed_norm::Float64
     ancillary_projection_error::Float64
     ancillary_projection_errors::Vector{Float64}
     capacity_loss::Int
@@ -359,6 +361,7 @@ function _gse_expansion_info(t::TreeTopology, report)
         nodeid(t, report.target),
         edges,
         report.state_embedding_error,
+        report.replaced_seed_norm,
         report.ancillary_projection_error,
         report.ancillary_projection_errors,
         report.capacity_loss,
