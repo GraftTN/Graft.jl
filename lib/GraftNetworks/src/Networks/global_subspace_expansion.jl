@@ -322,10 +322,11 @@ function _gse_select(
     dim(only(domain(complement))) == 0 && return nothing, 0.0
     projected = [complement' * F for F in active]
     complement_norm = Float64(maximum(norm, projected))
-    room == 0 && return nothing, complement_norm
-
     # Below this level a direction is contraction roundoff, not signal.
     resolution = 100 * eps(real(scalartype(retained))) * maximum(norm, active)
+    (room == 0 || complement_norm <= resolution) &&
+        return nothing, complement_norm
+
     selected, values, _ = split_svd(
         reduce(catdomain, projected),
         TruncationScheme(;

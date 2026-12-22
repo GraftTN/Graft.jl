@@ -12,8 +12,16 @@ using Test
 
 @testset "TDVP1 expansion-family names" begin
     @test TDVP1_CBE() isa TDVP1_CBE
-    @test TDVP1_GSE(ancillary_shift=0.01) isa TDVP1_GSE
-    @test_throws UndefKeywordError TDVP1_GSE()
+    gse = (; ancillary_shift=0.01, zip_maxdim=100, memory_cap_bytes=2^20)
+    @test TDVP1_GSE(; gse...) isa TDVP1_GSE
+    # Shift and work budgets are the caller's; none has a default.
+    for key in keys(gse)
+        @test_throws UndefKeywordError TDVP1_GSE(; Base.structdiff(gse, NamedTuple{(key,)})...)
+    end
+    # The exact-product controls are gone, not ignored.
+    for key in (:max_exact_bond, :max_exact_payload, :optimize)
+        @test_throws MethodError TDVP1_GSE(; gse..., key => 1)
+    end
     @test TDVP1_LSE() isa TDVP1_LSE
     @test !isdefined(GraftEvolution, :GSE_TDVP)
     @test !isdefined(GraftEvolution, :LSE_TDVP)

@@ -27,7 +27,7 @@ end
 Diagnostics for one complete global-subspace expansion after its ranks were
 reconciled. The projection errors are the total 2-norm each ancillary lost to
 the installed bonds; the compression error made while generating an ancillary
-is reported separately in `GSEInfo.ancillary_truncation_errors`.
+is reported separately in `GSEInfo.ancillary_compression`.
 `state_embedding_error` bounds the 2-norm change of the state, and `sweeps`
 counts selection sweeps (more than one when bond capacities were binding).
 """
@@ -41,12 +41,28 @@ struct GlobalSubspaceExpansionInfo
     sweeps::Int
 end
 
-"""Diagnostics from ancillary construction, GSE enrichment, and TDVP1."""
+"""
+Diagnostics from ancillary construction, GSE enrichment, and TDVP1.
+
+`ancillary_compression[n]` is the two-pass zip report of auxiliary `n`,
+relative to the action on the *stored* auxiliary `n - 1`: range clipping and
+zip residual under `zip_maxdim`, then the canonical sweep under
+`ancillary_trunc`. An unmeasured or numerically unresolved loss is `nothing`
+there, never zero. What the installed bonds then cannot hold is reported
+separately in `expansion`.
+
+The memory fields are payload sizes held outside the per-compression workspace
+estimate in `ancillary_compression[n].memory`: the prepared operator, its peak
+during preparation, and all stored auxiliaries. They are not process RSS.
+"""
 struct GSEInfo{S<:Number}
     ancillary_order::Int
     ancillary_shift::S
     action_count::Int
-    ancillary_truncation_errors::Vector{Float64}
+    ancillary_compression::Vector{ZipReport}
+    operator_bytes::Int
+    operator_peak_bytes::Int
+    ancillary_bytes::Int
     expansion::GlobalSubspaceExpansionInfo
     initial_bond_dimensions::Vector{Int}
     enriched_bond_dimensions::Vector{Int}
@@ -56,39 +72,50 @@ struct GSEInfo{S<:Number}
     propagation_seconds::Float64
 end
 
+# Where an enrichment leaves the orthogonality center unless the caller says
+# otherwise: `false` is the root, `true` the first postorder leaf. This is the
+# only place that chooses; `global_subspace_expand!` maps it to a node.
+const _GSE_DEFAULT_REVERSE = false
+
 """
-    TDVP1_GSE(; ancillary_shift, ancillary_order=2,
-              ancillary_trunc=TruncationScheme(maxdim=100),
+    TDVP1_GSE(; ancillary_shift, zip_maxdim, memory_cap_bytes,
+              ancillary_order=2, ancillary_trunc=TruncationScheme(maxdim=100),
               trunc=TruncationScheme(maxdim=100), max_add=8,
               eager=true, ...)
 
-Paper-style Yang--White global-subspace-expansion TDVP.  Before each TDVP1
-step, construct the literal global ancillary sequence
-`(I - ancillary_shift * H)^n * psi`, select its bond complements in
-synchronous tree sweeps, and embed `psi` in the common enlarged manifold. The
-enlarged ranks fit the row spaces at both ends of every bond; a state whose own
-bonds do not fit is rejected (see `GraftNetworks.global_subspace_expand!`).
-`ancillary_shift` is an explicit caller-owned construction parameter and is
-never inferred from the propagation step `dz`.
+Yang--White global-subspace-expansion TDVP. Before each TDVP1 step, generate
+`ancillary_order` auxiliaries `u[n+1] = C(u[n] - ancillary_shift * H * u[n])`
+from `u[0] = psi`, select their bond complements in synchronous tree sweeps,
+and embed `psi` in the common enlarged manifold. The enlarged ranks fit the
+row spaces at both ends of every bond; a state whose own bonds do not fit is
+rejected (see `GraftNetworks.global_subspace_expand!`). `ancillary_shift` is an
+explicit caller-owned parameter, never inferred from the propagation step `dz`.
+The auxiliaries are not normalized or orthogonalized.
 
-Ancillary recurrence steps use exact `apply` followed by
-`truncated_linear_combination`; `max_exact_bond` and `max_exact_payload` bound
-the intermediate direct sums before truncation.  The entire enrichment and
-TDVP1 propagation are staged on a copy of the state and committed only after
-both complete successfully.
+`C` is one `GraftNetworks.zip_compress` of the combined sum: no exact operator
+product or block sum of the whole tree is formed. `zip_maxdim` caps the working
+rank of the zip and must be at least `ancillary_trunc.maxdim`, the retained rank
+of an auxiliary. Neither limits the directions admitted into the state, which
+`max_add` and `trunc` control. `memory_cap_bytes` bounds the estimated workspace
+of the operator preparation and of each compression separately. A larger request
+raises `ZipMemoryError`; ranks are never lowered to fit. The cap does not cover
+the stored auxiliaries, the enrichment sweeps, or TDVP1.
+
+`krylovdim` is the local exponential dimension of TDVP1. The entire enrichment
+and propagation are staged on a copy of the state and committed only after both
+complete successfully.
 """
 Base.@kwdef mutable struct TDVP1_GSE{S<:Number} <: Evolver
     ancillary_order::Int = 2
     ancillary_shift::S
+    zip_maxdim::Int
+    memory_cap_bytes::Int
     ancillary_trunc::TruncationScheme = TruncationScheme(; maxdim=100)
     trunc::TruncationScheme = TruncationScheme(; maxdim=100)
     max_add::Int = 8
     enrichment_atol::Float64 = 1e-12
     enrichment_rtol::Float64 = 1e-10
-    reverse::Bool = false
-    max_exact_bond::Int = 4096
-    max_exact_payload::Int = 100_000_000
-    optimize::Bool = true
+    reverse::Bool = _GSE_DEFAULT_REVERSE
     order::Int = 2
     krylovdim::Int = 30
     tol::Float64 = 1e-12
@@ -107,8 +134,8 @@ end
 """
     gse_enrich!(ev, psi, H) -> (psi, info)
 
-Construct global ancillary powers using `ev.ancillary_shift`, synchronously
-enrich every tree edge, and return typed diagnostics.  This operation performs
+Generate the shifted auxiliaries, synchronously enrich every tree edge, and
+return typed diagnostics.  This operation performs
 no time propagation; [`step!`](@ref) follows it with TDVP1.
 """
 function gse_enrich!(ev::TDVP1_GSE, psi::TTNS, H::TTNO)
@@ -124,7 +151,7 @@ function _gse_enrich_staged!(ev::TDVP1_GSE, psi::TTNS, H::TTNO)
     _check_gse(ev, psi, H)
     initial_bonds = _gse_bond_dimensions(psi)
     ancillary_started = time_ns()
-    ancillaries, truncation_errors = _gse_ancillaries(ev, psi, H)
+    ancillaries, compression, prepared = _gse_ancillaries(ev, psi, H)
     ancillary_seconds = (time_ns() - ancillary_started) / 1.0e9
     enrichment_started = time_ns()
     _, raw_report = global_subspace_expand!(
@@ -143,7 +170,10 @@ function _gse_enrich_staged!(ev::TDVP1_GSE, psi::TTNS, H::TTNO)
         ev.ancillary_order,
         ev.ancillary_shift,
         ev.ancillary_order,
-        truncation_errors,
+        compression,
+        prepared.storage_bytes,
+        prepared.peak_bytes,
+        sum(_gse_payload_bytes, ancillaries),
         expansion,
         initial_bonds,
         enriched_bonds,
@@ -180,7 +210,10 @@ function step!(ev::TDVP1_GSE, psi::TTNS, H::TTNO, dz::Number)
         enrichment_info.ancillary_order,
         enrichment_info.ancillary_shift,
         enrichment_info.action_count,
-        enrichment_info.ancillary_truncation_errors,
+        enrichment_info.ancillary_compression,
+        enrichment_info.operator_bytes,
+        enrichment_info.operator_peak_bytes,
+        enrichment_info.ancillary_bytes,
         enrichment_info.expansion,
         enrichment_info.initial_bond_dimensions,
         enrichment_info.enriched_bond_dimensions,
@@ -205,7 +238,7 @@ function _check_gse(ev::TDVP1_GSE, psi::TTNS, H::TTNO)
         throw(ArgumentError("TDVP1_GSE: H and psi have mismatched spacetype"))
     promote_type(eltype(psi), eltype(H)) == eltype(psi) ||
         throw(ArgumentError(
-            "TDVP1_GSE: exact H action would promote the TTNS eltype; " *
+            "TDVP1_GSE: H action would promote the TTNS eltype; " *
             "convert the input state explicitly"))
     ev.ancillary_order >= 1 ||
         throw(ArgumentError("TDVP1_GSE: ancillary_order must be positive"))
@@ -215,10 +248,12 @@ function _check_gse(ev::TDVP1_GSE, psi::TTNS, H::TTNO)
         throw(ArgumentError("TDVP1_GSE: enrichment_atol must be nonnegative"))
     ev.enrichment_rtol >= 0 ||
         throw(ArgumentError("TDVP1_GSE: enrichment_rtol must be nonnegative"))
-    ev.max_exact_bond >= 1 ||
-        throw(ArgumentError("TDVP1_GSE: max_exact_bond must be positive"))
-    ev.max_exact_payload >= 1 ||
-        throw(ArgumentError("TDVP1_GSE: max_exact_payload must be positive"))
+    1 <= ev.ancillary_trunc.maxdim <= ev.zip_maxdim ||
+        throw(ArgumentError(
+            "TDVP1_GSE: need 1 <= ancillary_trunc.maxdim <= zip_maxdim, got " *
+            "$(ev.ancillary_trunc.maxdim) and $(ev.zip_maxdim)"))
+    ev.memory_cap_bytes >= 1 ||
+        throw(ArgumentError("TDVP1_GSE: memory_cap_bytes must be positive"))
     ev.order in (1, 2) ||
         throw(ArgumentError("TDVP1_GSE: order must be 1 or 2"))
     _gse_finite(ev.ancillary_shift) ||
@@ -242,33 +277,30 @@ end
 
 _gse_finite(value::Number) = isfinite(real(value)) && isfinite(imag(value))
 
+"""Shifted powers of `psi`, one combined zip each, with their reports."""
 function _gse_ancillaries(ev::TDVP1_GSE, psi::TTNS, H::TTNO)
     T = eltype(psi)
     shift = convert(T, ev.ancillary_shift)
-    current = copy(psi)
+    prepared = ZipOperator(H; memory_cap_bytes=ev.memory_cap_bytes)
+    current = psi
     ancillaries = TTNS[]
-    errors = Float64[]
+    reports = ZipReport[]
     for _ in 1:ev.ancillary_order
-        acted = apply(
-            H, current;
-            center=topology(current).root,
-            optimize=ev.optimize,
-        )
-        eltype(acted) == T ||
-            throw(ArgumentError(
-                "TDVP1_GSE: H action changed the ancillary eltype"))
-        current, error_bound = truncated_linear_combination(
-            TTNS[current, acted],
-            T[one(T), -shift];
+        current, report = zip_compress(
+            ((one(T), nothing, current), (-shift, prepared, current));
+            metrics=zip_exterior_metrics,
+            zip_maxdim=ev.zip_maxdim,
             trunc=ev.ancillary_trunc,
-            max_bond=ev.max_exact_bond,
-            max_payload=ev.max_exact_payload,
+            memory_cap_bytes=ev.memory_cap_bytes,
         )
         push!(ancillaries, current)
-        push!(errors, Float64(error_bound))
+        push!(reports, report)
     end
-    return ancillaries, errors
+    return ancillaries, reports, prepared
 end
+
+_gse_payload_bytes(state::TTNS) =
+    sum(A -> dim(space(A)), state.tensors) * sizeof(eltype(state))
 
 function _gse_expansion_info(t::TreeTopology, report)
     edges = GlobalSubspaceEdgeInfo[

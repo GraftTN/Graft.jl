@@ -42,8 +42,9 @@ evolve!(ev, ψ, O, -0.05im, 100)                  # real-time evolution, bond-ad
 `PredictorCBE()` default, `PredictorLegacyCBE()` for the former finite-step
 predictor, `NaiveCBE(rng=...)` for explicit-RNG randomized selection, and the
 strict chain-only `LGVDCBE()` implementation with factorized C2/C3 selection.
-`TDVP1_GSE(ancillary_shift=...)` is the global Yang--White ancillary-Krylov
-bootstrap; `TDVP1_LSE` retains the local effective-two-site expansion schedule.
+`TDVP1_GSE(ancillary_shift=..., zip_maxdim=..., memory_cap_bytes=...)` is the
+global Yang--White ancillary-Krylov bootstrap; it compresses each shifted
+auxiliary in one tree zip under those work budgets. `TDVP1_LSE` retains the local effective-two-site expansion schedule.
 
 ## Tests
 
@@ -330,8 +331,9 @@ does not imply that every variant in the paper is implemented.
    [arXiv](https://arxiv.org/abs/2005.06104)
 
    **Provenance:** Global ancillary-Krylov foundation for `TDVP1_GSE`, which
-   constructs explicit `(I - shift*H)^n ψ` reference states and installs their
-   selected complements through synchronized network sweeps. `TDVP1_LSE`
+   compresses each `(I - shift*H)` action of the ancillary recurrence in one
+   exterior-weighted tree zip and installs the selected complements through
+   synchronized network sweeps. `TDVP1_LSE`
    remains the separate local effective-two-site expansion schedule.
 
 8. **Implicit logarithmic-time evolution** — *implemented; algorithmic basis*

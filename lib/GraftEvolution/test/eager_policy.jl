@@ -32,7 +32,8 @@ end
     @test TDVP1().eager
     @test TDVP2().eager
     @test TDVP1_CBE().eager
-    @test TDVP1_GSE(ancillary_shift=0.1).eager
+    @test TDVP1_GSE(ancillary_shift=0.1, zip_maxdim=100,
+                    memory_cap_bytes=2^20).eager
     @test TDVP1_LSE().eager
     @test GlobalKrylov().eager
     @test TDVP2().fuse_turning
@@ -40,7 +41,8 @@ end
     @test !TDVP1(eager=false).eager
     @test !TDVP2(eager=false).eager
     @test !TDVP1_CBE(eager=false).eager
-    @test !TDVP1_GSE(ancillary_shift=0.1, eager=false).eager
+    @test !TDVP1_GSE(ancillary_shift=0.1, zip_maxdim=100,
+                     memory_cap_bytes=2^20, eager=false).eager
     @test !TDVP1_LSE(eager=false).eager
     @test !GlobalKrylov(eager=false).eager
     @test !TDVP2(fuse_turning=false).fuse_turning
