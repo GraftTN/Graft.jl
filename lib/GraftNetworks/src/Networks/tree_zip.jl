@@ -163,6 +163,8 @@ function _zip_sources(sources, b, gram)
     aligned = IdDict{typeof(reference),typeof(reference)}()
     terms = map(Tuple(active)) do i
         coeff, op, x = sources[i]
+        T <: Real && !isreal(coeff) && throw(ArgumentError(
+            "zip_compress: complex coefficient at source $i requires a complex state"))
         typeof(x) === typeof(reference) && topology(x) == t && x.hasphys == reference.hasphys ||
             throw(ArgumentError("zip_compress: incompatible source type, topology or layout"))
         _check_exact_combination_spaces(reference, x)
@@ -277,14 +279,16 @@ function _zip_root(maps, terms, reference)
 end
 
 # A structural dimension bound often settles this without an SVD. For a
-# wider panel, a rank-b factor is a direct span ONLY if its entire tail
-# vanishes; no unweighted clipped factor is ever returned.
+# wider panel, distinguish numerical null columns (e.g. duplicate sources)
+# from a resolved tail. Only the latter needs the exterior-weighted SVD.
 function _zip_direct_span(panel, cap)
     if min(dim(codomain(panel)), dim(domain(panel))) <= cap
         return first(left_orth(panel; alg=:qr))
     end
     U, _, _, tail = split_svd_with_error(panel, TruncationScheme(; maxdim=cap))
-    return iszero(tail) ? U : nothing
+    tolerance = max(dim(codomain(panel)), dim(domain(panel))) *
+                eps(real(scalartype(panel))) * norm(panel)
+    return tail <= tolerance ? U : nothing
 end
 
 function _zip_weighted_span(panel, G, cap, n, t)
@@ -323,7 +327,14 @@ end
 
 function _zip_metrics!(b, metrics, terms, children, gram, held)
     baseline = _zip_live(b) + held
-    data = metrics(terms, children; memory_cap_bytes=b.cap - baseline, gram)
+    data = try
+        metrics(terms, children; memory_cap_bytes=b.cap - baseline, gram)
+    catch e
+        e isa ZipMemoryError || rethrow()
+        # The provider sees only the remaining workspace. Express its
+        # refusal in the caller's units, including the still-live zip.
+        rethrow(ZipMemoryError(e.node, e.stage, baseline + e.requested_bytes, b.cap))
+    end
     b.peak = max(b.peak, baseline + data.stats.peak)
     b.grams = data.stats.grams
     return data
@@ -417,7 +428,16 @@ function _zip_finish!(out, cuts, data, b, trunc)
     zip_norm_sq = Float64(abs2(norm(out)))
     target = data.target_norm_sq
     loss = target === nothing ? nothing : target - zip_norm_sq
-    unresolved = loss !== nothing && abs(loss) <= data.floor
+    # The independently contracted Gram and the chain of QR/SVD projections
+    # both contribute to the uncertainty in this difference of squared norms.
+    floor = data.floor + 64 * nnodes(t) * eps(real(eltype(out))) * zip_norm_sq
+    loss !== nothing && loss < -floor && throw(ArgumentError(
+        "zip_compress: negative squared zip loss beyond roundoff " *
+        "(target_norm_sq=$target, zip_norm_sq=$zip_norm_sq, floor=$floor)"))
+    # With no active terms both norms are exactly zero. In contrast, a
+    # measured zero from interfering terms is subject to cancellation.
+    unresolved = loss !== nothing && (data.target_unresolved || !iszero(target)) &&
+                 abs(loss) <= floor
     unresolved && (loss = nothing)
     residual = loss === nothing ? nothing : sqrt(loss)
     # Every downward SVD and return QR can only shrink the edge. Bound

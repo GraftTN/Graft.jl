@@ -44,8 +44,10 @@ function _zip_pair_node!(m, cache, bra, ket, n, to)
     else
         spec, args = _fit_operator_build_env_spec(cache, bra, ket, cache.operator, n, to)
     end
+    # In the double layer a left fold across all siblings leaves both
+    # operator wires open per child. Let the planner interleave the layers.
     plan, _ = Planning.get_or_plan!(cache.plans, :zip_message, spec, args, eltype(ket);
-                                    optimize=false)
+                                    optimize=double)
     scratch = ceil(BigInt, plan.live_peak_bytes)
     _zip_message_space!(m, t, n, double ? :double_layer : :message, scratch)
     double && (m.double_peak = max(m.double_peak, Int(scratch)))
@@ -164,7 +166,10 @@ function zip_exterior_metrics(
             scale += abs(z)
         end
     end
-    floor = eps(real(T)) * max(nnodes(t), length(sources)^2) * scale
+    # Allow roundoff in the per-node contractions even for a caller-supplied
+    # Gram, then in the sum of its weighted entries. Scale by the absolute
+    # contributions, not by the possibly cancelling result.
+    floor = eps(real(T)) * (64 * nnodes(t) + length(sources)^2) * scale
     total >= -floor || throw(ArgumentError("zip_exterior_metrics: negative target norm squared"))
     return (; grams, target_norm_sq=measure ? Float64(max(total, 0)) : nothing,
             target_unresolved=measure && total <= floor, floor, stats=m,
