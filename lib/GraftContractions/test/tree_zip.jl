@@ -2,13 +2,13 @@ module TreeZipTests
 
 using Test
 using Random: Xoshiro, randn
-using GraftFoundation: FermionParity, TensorMap, TreeTopology, TruncationScheme,
+using GraftFoundation: TensorMap, TreeTopology, TruncationScheme, sectortype,
     absorb_on_leg, childslot, dim, dual, flip, id, isdual, mps_topology, nodeindex,
     norm, numind, ⊗, ←, ℂ
 using GraftNetworks: TTNS, TTNO, ZipOperator, ZipMemoryError, center, check_arrows,
     move_center!, virtualspace, zip_compress
 using GraftContractions: EnvCache, build_env, zip_exterior_metrics
-using GraftSymbolic: OpSum, SiteOp, Term, fermion_ops_z2, spin_ops
+using GraftSymbolic: OpSum, SiteOp, Term, boson_ops_u1, fermion_ops_z2, spin_ops
 using GraftTestUtils: categorical_coordinates, product_ttns, random_ttns, to_dense
 using GraftTTNOBuild: ttno_from_opsum
 
@@ -53,9 +53,10 @@ end
 
 # Match categorical_coordinates' site order. Graded to_dense(TTNO) uses
 # apply, so it cannot independently validate a change of operator gauge.
-function fermion_basis(T, topo, phys)
+function two_level_basis(T, topo, phys)
+    charge = sectortype(first(values(phys)))
     return [product_ttns(T, topo, phys,
-        Dict(site => FermionParity((bits >> (i - 1)) & 1) for (i, site) in enumerate(topo.ids)))
+        Dict(site => charge((bits >> (i - 1)) & 1) for (i, site) in enumerate(topo.ids)))
         for bits in 0:(2^length(topo.ids) - 1)]
 end
 
@@ -72,7 +73,7 @@ function hopping_fixture(T)
     phys = Dict(site => f.P for site in t.ids)
     terms = OpSum() + Term(1.0, SiteOp(:site1, :Cd, f.Cd), SiteOp(:site2, :C, f.C))
     H = ttno_from_opsum(terms, t, phys; elt=T, hermitian=false)
-    return H, fermion_basis(T, t, phys)
+    return H, two_level_basis(T, t, phys)
 end
 
 function check_operator_gauge(T)
@@ -87,6 +88,52 @@ function check_operator_gauge(T)
     @test isdual(virtualspace(H, child)) && H.tensors == before
     @test !isdual(virtualspace(prepared.operator, child))
     @test norm(sandwich_matrix(prepared.operator, basis) - reference) <= ZIP_TOL
+end
+
+function check_scaled_sectors(T)
+    t = mps_topology(2)
+    f = fermion_ops_z2(; elt=T)
+    b = boson_ops_u1(1; elt=T)
+    for (ops, create, destroy) in ((f, f.Cd, f.C), (b, b.Bd, b.B))
+        phys = Dict(site => ops.P for site in t.ids)
+        basis = two_level_basis(T, t, phys)
+        function hopping(scale)
+            terms = OpSum() + Term(1.0, SiteOp(:site1, :I, ops.I)) +
+                Term(0.5 / scale, SiteOp(:site1, :raise, scale * create),
+                     SiteOp(:site2, :lower, destroy)) +
+                Term(-0.25, SiteOp(:site1, :lower, destroy), SiteOp(:site2, :raise, create))
+            return ttno_from_opsum(terms, t, phys; elt=T, hermitian=false)
+        end
+        reference = sandwich_matrix(hopping(1.0), basis)
+        H = hopping(1e-15)
+        flip_edge!(H, only(t.children[t.root]))
+        before = sandwich_matrix(H, basis)
+        op = ZipOperator(H; memory_cap_bytes=ZIP_MEMORY_CAP)
+        after = sandwich_matrix(op.operator, basis)
+        tol = 1e-12 * norm(reference)
+        @test norm(before - reference) <= tol
+        @test norm(after - reference) <= tol
+        @test abs(op.dropped_norm - norm(after - before)) <= tol
+    end
+end
+
+function check_operator_change(T)
+    # The leaf columns differ by an unresolved component. Its parent
+    # weight makes the absolute change measurable, though still tiny
+    # relative to the operator. A local SVD tail misses that weight.
+    t = mps_topology(2)
+    P = ℂ^2
+    parent = zeros(T, 2, 2, 2, 1)
+    parent[2, 1, 1, 1] = 2^26
+    leaf = zeros(T, 2, 2, 2)
+    leaf[1, 1, :] .= 1
+    leaf[2, 2, 2] = 2.0^-51
+    H = TTNO(t, [TensorMap(parent, P ⊗ P ← P ⊗ ℂ^1), TensorMap(leaf, P ← P ⊗ P)])
+    op = ZipOperator(H; memory_cap_bytes=ZIP_MEMORY_CAP)
+    change = norm(to_dense(H) - to_dense(op.operator))
+    @test op.dropped_channels == 1
+    @test change > 1e-10
+    @test abs(op.dropped_norm - change) <= 1e-12
 end
 
 function check_operator_null_channels(T)
@@ -139,7 +186,7 @@ function graded_comb_fixture(T)
         Term(-0.7, SiteOp(:a, :Cd, fermion.Cd), SiteOp(:d, :C, fermion.C)) +
         Term(-0.7, SiteOp(:a, :C, fermion.C), SiteOp(:d, :Cd, fermion.Cd))
     operator = ttno_from_opsum(terms, topo, phys; elt=T, hermitian=true)
-    matrix = sandwich_matrix(operator, fermion_basis(T, topo, phys))
+    matrix = sandwich_matrix(operator, two_level_basis(T, topo, phys))
     state = random_ttns(Xoshiro(131), T, topo, phys, P)
     other = random_ttns(Xoshiro(137), T, topo, phys, P)
     # The :d cut carries odd operator channels as well as odd state channels.
@@ -414,6 +461,8 @@ end
 
 @testset "Tree zip ($T)" for T in (Float64, ComplexF64)
     @testset "Dual operator bond preserves direct sandwiches" check_operator_gauge(T)
+    @testset "Scaled charged and fermionic channels" check_scaled_sectors(T)
+    @testset "Operator difference includes parent weights" check_operator_change(T)
     @testset "Null operator channels on a product eigenseed" check_operator_null_channels(T)
     @testset "Lossless diagnostics across seeds" check_lossless(T)
     @testset "Unclipped sums" begin
