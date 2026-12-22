@@ -7,8 +7,8 @@ using GraftEvolution: AdaptiveGlobalKrylov, AdaptiveKrylovInfo, Evolution,
     KrylovStagnation, step!
 using GraftFoundation: TensorMap, TreeTopology, TruncationScheme, childslot,
     dim, dual, flip, mps_topology, nodeindex, numind, ℂ, ←, ⊗
-using GraftNetworks: TTNO, ZipOperator, ZipMemoryError, center, check_arrows, move_center!,
-    update_tensor!, virtualspace
+using GraftNetworks: TTNO, ZipOperator, ZipMemoryError, center, check_arrows,
+    exact_linear_combination, move_center!, update_tensor!, virtualspace
 using GraftSymbolic: OpSum, SiteOp, Term, fermion_ops_z2, spin_ops
 using GraftTestUtils: categorical_coordinates, product_ttns, random_ttns, to_dense
 using GraftTTNOBuild: ttno_from_opsum
@@ -111,6 +111,31 @@ function check_clipped_comb(psi, H, matrix)
     @test report.zip_loss_sq > 0 && report.exterior_contractions > 0
     @test matches(report.zip_loss_sq, norm(residual)^2 - report.zip_norm_sq)
     @test gk.last_info.assembly_distance_sq > 0 && check_arrows(out)
+end
+
+function check_projector_string()
+    t = mps_topology(120)
+    sites = reverse(t.ids)  # flip the leaf, farthest from the coefficient
+    spin = spin_ops()
+    p0 = TensorMap(ComplexF64[1 0; 0 0], ℂ^2 ← ℂ^2)
+    string = Term(1.0, SiteOp(first(sites), :X, spin.X),
+                  (SiteOp(site, :P0, p0) for site in sites[2:end])...)
+    terms = OpSum() + Term(1.0, SiteOp(first(sites), :I, spin.I)) + string
+    H = ttno_from_opsum(terms, t, Dict(site => spin.P for site in sites); hermitian=true)
+    entries = Dict(site => ComplexF64[1, 0] for site in sites)
+    psi = product_ttns(ComplexF64, t, entries)
+    z = -1.0im
+    gk = propagator(; k=2, work=4)
+    step!(gk, psi, H, z)
+    @test gk.last_info.dimension == 2
+
+    # All spectator sites stay in |0>. Exponentiate the exact dense
+    # restriction, then measure the full state error, including leakage.
+    target = exp(z * [1.0 1.0; 1.0 1.0])[:, 1]
+    entries[first(sites)] = target
+    reference = product_ttns(ComplexF64, t, entries)
+    difference = exact_linear_combination([psi, reference], [1, -1])
+    @test norm(difference) <= 1e-10 * max(1, norm(target))
 end
 
 function check_weak_directions()
@@ -317,6 +342,7 @@ end
         end
         @testset "Physical-leg-free junction ($T)" check_junction(T)
     end
+    @testset "120-site projector string" check_projector_string()
     @testset "Clipped weak directions" check_weak_directions()
     @testset "Cancellation inside the action" for n in (4, 6)
         check_eigenseed(n)
