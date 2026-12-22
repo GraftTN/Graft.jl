@@ -43,8 +43,7 @@ defaults, and [`bug_evolver`](@ref) refuses any other settings.
 The gate covers zero-time enrichment in both sweep directions followed by
 `nsteps` BUG steps, for every integrator in `error_budgets` on both layouts.
 
-Graft's current GSE evolver has no `zip_maxdim`; the value is recorded here for
-the tree-zip implementation.
+`zip_maxdim` is the working rank of the tree zip that generates the auxiliaries.
 """
 Base.@kwdef struct HandoffSettings
     symmetry::Symbol = :parity_x_particle_number

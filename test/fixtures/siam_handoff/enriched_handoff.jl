@@ -5,15 +5,20 @@
 #
 # Gated: zero-time enrichment (both sweep directions), then every step by BUG.
 # Comparison only: one full TDVP1_GSE step, then BUG for the remaining steps.
-# `zip_maxdim` has no effect while ancillaries come from exact operator products.
+# Auxiliaries come from the tree zip under the approved `zip_maxdim`.
 using Graft, Printf
 include("siam_handoff.jl")
 using .SIAMHandoff
 
+# Workspace admission limit per operator preparation or zip; it never lowers a
+# rank. Not part of the approved settings: chosen equal to the BUG cap, 1 GiB.
+const ZIP_MEMORY_CAP_BYTES = 2^30
+
 function gse_evolver(settings; reverse)
     is_approved(settings) || throw(ArgumentError("handoff settings are not the approved ones"))
     return TDVP1_GSE(; ancillary_order=settings.ancillary_order,
-        ancillary_shift=settings.ancillary_shift, ancillary_trunc=settings.ancillary_trunc,
+        ancillary_shift=settings.ancillary_shift, zip_maxdim=settings.zip_maxdim,
+        memory_cap_bytes=ZIP_MEMORY_CAP_BYTES, ancillary_trunc=settings.ancillary_trunc,
         trunc=settings.state_trunc, max_add=settings.max_add,
         enrichment_atol=settings.enrichment_atol, enrichment_rtol=settings.enrichment_rtol,
         reverse, order=settings.tdvp_order, krylovdim=settings.tdvp_krylovdim,
@@ -33,10 +38,38 @@ function report(label, record, budget, seed_atol, gse)
             gse.last_info === nothing ? "none" : gse.last_info.enriched_bond_dimensions,
             isempty(record.bonds) ? "none" : last(record.bonds), record.failure)
     if gse.last_info !== nothing
-        expansion = gse.last_info.expansion
-        @printf("    expansion: capacity_loss=%d sweeps=%d ancillary_projection_error=%.3e ancillary_truncation_errors=%s\n",
-                expansion.capacity_loss, expansion.sweeps, expansion.ancillary_projection_error,
-                gse.last_info.ancillary_truncation_errors)
+        info = gse.last_info
+        expansion = info.expansion
+        println("    expansion: target=", expansion.target, " sweeps=", expansion.sweeps,
+                " tentative=", sum(edge -> edge.rank_tentative, expansion.edges),
+                " installed=", sum(edge -> edge.rank_after, expansion.edges),
+                " capacity_loss=", expansion.capacity_loss,
+                " reselection_loss=", expansion.reselection_loss,
+                " arbitrary_completions=",
+                sum(edge -> edge.arbitrary_completions, expansion.edges),
+                " state_embedding_error=", expansion.state_embedding_error,
+                " ancillary_projection_errors=", expansion.ancillary_projection_errors)
+        for edge in expansion.edges
+            println("    edge ", edge.edge, ": ", edge.rank_before, " -> ", edge.rank_tentative,
+                    " -> ", edge.rank_after, " capacity=", edge.capacity_loss,
+                    " reselection=", edge.reselection_loss,
+                    " completions=", edge.arbitrary_completions,
+                    " projection_error=", edge.ancillary_projection_error,
+                    " complement_norm=", edge.ancillary_complement_norm)
+        end
+        # `nothing` is an unmeasured or unresolved loss, not zero.
+        for (n, zip) in enumerate(info.ancillary_compression)
+            println("    auxiliary ", n, ": range_clipped_cuts=",
+                    count(cut -> cut.range_clipped, zip.cuts),
+                    " max_zip_rank=", maximum(cut -> cut.zip_rank, zip.cuts),
+                    " max_retained_rank=", maximum(cut -> cut.retained_rank, zip.cuts),
+                    " target_norm_sq=", zip.target_norm_sq,
+                    " zip_residual_norm=", zip.zip_residual_norm,
+                    " zip_loss_unresolved=", zip.zip_loss_unresolved,
+                    " sweep_discarded_bound=", zip.sweep_discarded_bound,
+                    " peak_bytes=", zip.memory.peak_bytes,
+                    " memory_cap_bytes=", zip.memory.memory_cap_bytes)
+        end
     end
     println("    occupations=", record.occupations)
     flush(stdout)
