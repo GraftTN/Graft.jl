@@ -23,15 +23,15 @@ STAGE = HERE / "run_stage.jl"
 
 SCHEDULES = ["strict_gk", "fixed_gk", "adaptive_gk", "adaptive_gk_throughout",
              "gse_tdvp1", "gse_tdvp1_throughout", "tdvp2"]
+ORDER3_EXTRA = "gse_tdvp1_order3_extra"    # tree only, labelled extra, not gated
 RUNGS = 4
 REPEATS = 3
 PROCESS_LIMIT = 8 * 2**30      # approved: one third of this machine's memory
 TIME_LIMIT = 30 * 60           # approved: per rung, in seconds
 RESOLVED_BYTES = 64 * 2**20    # approved: smallest meaningful RSS difference
 
-# Quiet-machine gate. These two numbers are operational, not part of the approval.
+# Quiet-machine gate. Swap in use is recorded but does not block: most is stale.
 MIN_FREE_PERCENT = 50
-MAX_SWAP_USED = 8 * 2**30
 
 
 def command(*args):
@@ -40,9 +40,11 @@ def command(*args):
 
 def machine_state():
     free = re.search(r"free percentage: (\d+)%", command("memory_pressure", "-Q"))
+    pageouts = re.search(r"Pageouts:\s+(\d+)", command("vm_stat"))
     swap = re.search(r"used = ([\d.]+)M", command("sysctl", "-n", "vm.swapusage"))
     return {"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "free_percent": int(free.group(1)),
+            "pageouts": int(pageouts.group(1)),
             "swap_used_bytes": int(float(swap.group(1)) * 2**20),
             "load": os.getloadavg()}
 
@@ -55,8 +57,6 @@ def obstacles(state):
         found.append("other Julia processes: " + "; ".join(o.strip() for o in others))
     if state["free_percent"] < MIN_FREE_PERCENT:
         found.append(f"only {state['free_percent']}% memory free")
-    if state["swap_used_bytes"] > MAX_SWAP_USED:
-        found.append(f"{state['swap_used_bytes'] / 2**30:.1f} GiB swap used")
     return found
 
 
@@ -120,10 +120,13 @@ class Runner:
         job = {"job": name, "commit": self.commit, "smoke": self.smoke, "argv": argv,
                "status": status, "exit_code": process.returncode,
                "wall_seconds": time.monotonic() - started, "before": before, "after": after,
+               "memory_contaminated": after["pageouts"] != before["pageouts"],
                "forced_past": blocked, "records": records}
         with self.results.open("a") as output:
             output.write(json.dumps(job) + "\n")
         self.done[name] = job
+        if job["memory_contaminated"]:
+            print("  memory-contaminated: pages were swapped out during this job", flush=True)
         if status != "completed":
             print(f"  {status}, see {log}", flush=True)
         return records if status == "completed" else []
@@ -132,7 +135,9 @@ class Runner:
 def climb(runner, layout, spins, reference):
     """First passing rung of every schedule; schedules without one are absent."""
     passing = {}
-    schedules = ["adaptive_gk", "tdvp2"] if runner.smoke else SCHEDULES
+    schedules = ["adaptive_gk", "tdvp2"] if runner.smoke else list(SCHEDULES)
+    if layout == "tree" and not runner.smoke:
+        schedules.append(ORDER3_EXTRA)
     for schedule in schedules:
         for rung in range(1, 2 if runner.smoke else RUNGS + 1):
             records = runner.run("rung", layout, spins, schedule, rung, reference)
@@ -146,24 +151,29 @@ def climb(runner, layout, spins, reference):
 
 
 def rss_summary(runner, spins, passing):
-    rows = {}
     repeats = 1 if runner.smoke else REPEATS
+    records = {schedule: [] for schedule in passing}
     # One round over all methods at a time, so that drift does not favour one.
-    samples = {s: {"rss": [], "baseline": []} for s in passing}
     for repeat in range(1, repeats + 1):
         for schedule, rung in passing.items():
-            for kind, extra in (("baseline", ()), ("rss", (rung,))):
-                for record in runner.run(kind, "chain", spins, schedule, *extra, repeat=repeat):
-                    if kind == "baseline" or record["status"] == "completed":
-                        samples[schedule][kind].append(record["peak_rss_bytes"])
-    for schedule, values in samples.items():
-        if len(values["rss"]) < repeats or len(values["baseline"]) < repeats:
-            rows[schedule] = {"status": "incomplete", **values}
+            records[schedule] += [r for r in runner.run("rss", "chain", spins, schedule, rung,
+                                                        repeat=repeat)
+                                  if r["status"] == "completed"]
+    rows = {}
+    for schedule, found in records.items():
+        if len(found) < repeats:
+            rows[schedule] = {"status": "incomplete", "records": found}
             continue
-        extra = statistics.median(values["rss"]) - statistics.median(values["baseline"])
-        spread = max(max(v) - min(v) for v in values.values())
-        rows[schedule] = {**values, "increment_bytes": extra, "spread_bytes": spread,
-                          "resolved": extra > max(RESOLVED_BYTES, 3 * spread)}
+        peaks = [r["peak_rss_bytes"] for r in found]
+        added = [r["peak_minus_baseline_bytes"] for r in found]
+        spread = max(added) - min(added)
+        rows[schedule] = {"peak_rss_bytes": peaks, "peak_minus_baseline_bytes": added,
+                          "median_peak_bytes": statistics.median(peaks),
+                          "median_added_bytes": statistics.median(added),
+                          "spread_bytes": spread,
+                          "peak_set_by_warmup": any(r["peak_set_by_warmup"] for r in found),
+                          "resolved": statistics.median(added) > max(RESOLVED_BYTES, 3 * spread)
+                          and not any(r["peak_set_by_warmup"] for r in found)}
     return rows
 
 
@@ -200,13 +210,18 @@ def main():
         summary["rss"] = rss_summary(runner, resource, passing)
     if options.smoke:
         summary["refusals"] = runner.run("refusal", "chain", 4, 4, 50)
-        summary["probe"] = runner.run("probe", 2)
+        summary["probe"] = [r for path in ("zip", "block_sum")
+                            for r in runner.run("probe", 2, path)]
     else:
         summary["refusals"] = (runner.run("refusal", "chain", 8, 5) +
                                runner.run("refusal", "chain", 12, 4))
-        summary["probe"] = [r for bond in (4, 8, 16) for r in runner.run("probe", bond)]
+        summary["probe"] = [r for bond in (4, 8, 16)
+                            for path in ("zip", "block_sum")
+                            for r in runner.run("probe", bond, path)]
     summary["not_completed"] = {name: job["status"] for name, job in runner.done.items()
                                 if job["status"] != "completed"}
+    summary["memory_contaminated"] = [name for name, job in runner.done.items()
+                                      if job["memory_contaminated"]]
     path = directory / "summary.json"
     path.write_text(json.dumps(summary, indent=2) + "\n")
     print(f"wrote {path}")

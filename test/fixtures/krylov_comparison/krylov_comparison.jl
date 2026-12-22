@@ -8,7 +8,7 @@ the 8- and 12-spin comparison in its own process, and `launch.py` runs them all.
 module KrylovComparison
 
 using Graft
-using Graft.Backend: dim, codomain, ℂ
+using Graft.Backend: TensorMap, codomain, dim, ←, ℂ
 using Graft.Contractions: zip_exterior_metrics
 using Graft.Networks: ZipOperator, hasphys, zip_compress
 using Graft.Trees: edges, postorder
@@ -22,7 +22,7 @@ export SETTINGS, LAYOUTS, SCHEDULES, comparison_problem, thermal_reference,
     dense_purification, dense_propagate, dense_krylov, operator_rank_mismatches,
     strict_refusal, memory_probe, json
 
-# Fixed by the approval. Do not tune them to a result.
+# Fixed by the approval and its pre-run amendment. Do not tune them to a result.
 const SETTINGS = (;
     interval=0.05,                  # sampling interval in tau; beta = 2 tau
     samples=10,
@@ -53,6 +53,8 @@ const SCHEDULES = (;
     gse_tdvp1=(:gse_tdvp1, :tdvp2),
     gse_tdvp1_throughout=(:gse_tdvp1, :gse_tdvp1),
     tdvp2=(:tdvp2, :tdvp2),
+    # Added before any 8- or 12-spin run. Labelled extra: never gated.
+    gse_tdvp1_order3_extra=(:gse_tdvp1_order3, :tdvp2),
 )
 
 const NOT_APPLICABLE = "not applicable"
@@ -87,8 +89,10 @@ function comparison_problem(layout::Symbol, n::Int)
     # The builder's chain operator is not minimal (rank 23 instead of 14 for 12
     # spins). Remove numerical zeros only: relative to the operator's
     # Hilbert-Schmidt norm, about 5 * 2^n here, the threshold is roundoff.
+    before = maximum(values(_bonds(problem.K)))
     compress!(problem.K; compression_atol=5e-14 * 2.0^n)
-    result = (; layout, n, sites, hamiltonian=problem.K,
+    operator_max_rank = (; before, after=maximum(values(_bonds(problem.K))))
+    result = (; layout, n, sites, hamiltonian=problem.K, operator_max_rank,
         correlation=physical_ttno(problem, ends; hermitian=true),
         seed=infinite_temperature_state(problem).psi)
     mismatches = operator_rank_mismatches(result)
@@ -221,8 +225,9 @@ function opening_evolver(kind::Symbol, rung; strict_krylovdim=4)
         return AdaptiveGlobalKrylov(; krylovdim=s.krylovdim, zip_maxdim=rung.zip_maxdim,
             basis_trunc=rung.trunc, output_trunc=rung.trunc, gram_rtol=s.gram_rtol,
             step_rtol=s.step_rtol, memory_cap_bytes=s.zip_memory_cap_bytes)
-    elseif kind === :gse_tdvp1
-        return TDVP1_GSE(; ancillary_order=s.ancillary_order, ancillary_shift=rung.dtau,
+    elseif kind in (:gse_tdvp1, :gse_tdvp1_order3)
+        ancillary_order = kind === :gse_tdvp1 ? s.ancillary_order : 3
+        return TDVP1_GSE(; ancillary_order, ancillary_shift=rung.dtau,
             zip_maxdim=rung.zip_maxdim, memory_cap_bytes=s.zip_memory_cap_bytes,
             ancillary_trunc=rung.trunc, trunc=rung.trunc, max_add=rung.chi,
             order=s.tdvp_order, krylovdim=s.tdvp_krylovdim, tol=s.tdvp_tol, verbose=false)
@@ -235,9 +240,9 @@ end
 
 # ---------------------------------------------------------------- diagnostics
 
-_payload(psi::TTNS) = sum(A -> dim(codomain(A)) * dim(Graft.Backend.domain(A)), psi.tensors) *
-                      sizeof(eltype(psi))
-_bonds(psi::TTNS) = Dict(nodeid(topology(psi), child) => dim(virtualspace(psi, child))
+_node_bytes(A) = dim(codomain(A)) * dim(Graft.Backend.domain(A)) * sizeof(eltype(A))
+_payload(psi::TTNS) = sum(_node_bytes, psi.tensors)
+_bonds(psi::Union{TTNS,TTNO}) = Dict(nodeid(topology(psi), child) => dim(virtualspace(psi, child))
                          for (child, _) in edges(topology(psi)))
 
 const _ZIP_KEYS = (:zip_count, :exterior_seconds, :max_panel_bytes, :peak_sibling_bytes,
@@ -317,8 +322,8 @@ _outcome(error::ArgumentError) = occursin("max_exact", error.msg) ? :refused : :
 _outcome(error) = :error
 
 """
-    run_schedule(problem, schedule, rung; reference=nothing, max_steps=typemax(Int),
-                 state_error=false, strict_krylovdim)
+    run_schedule(problem, schedule, rung; reference=nothing, state_error=false,
+                 strict_krylovdim)
 
 Propagate the seed to `beta = 1` and return one record. The opening evolver takes
 the first step of length `rung.dtau`, the second one all later steps. With a
@@ -327,11 +332,11 @@ the first step of length `rung.dtau`, the second one all later steps. With a
 stagnation is recorded, not raised.
 """
 function run_schedule(problem, schedule::Symbol, rung; reference=nothing,
-                      max_steps::Int=typemax(Int), state_error::Bool=false,
+                      state_error::Bool=false,
                       strict_krylovdim::Int=SETTINGS.strict_krylovdim[problem.n])
     opening, later = SCHEDULES[schedule]
     steps_per_sample = round(Int, SETTINGS.interval / rung.dtau)
-    steps = min(max_steps, SETTINGS.samples * steps_per_sample)
+    steps = SETTINGS.samples * steps_per_sample
     psi, H = copy(problem.seed), problem.hamiltonian
     first_evolver = opening_evolver(opening, rung; strict_krylovdim)
     # One instance per role: an evolver owns caches bound to its own updates.
@@ -382,7 +387,7 @@ function run_schedule(problem, schedule::Symbol, rung; reference=nothing,
         status = complete && max_error <= SETTINGS.budget ? :pass : :over_budget
     end
     return (; layout=problem.layout, n=problem.n, schedule, chi=rung.chi, dtau=rung.dtau,
-            status, message, max_error, strict_basis_bytes, completed_steps=length(records), requested_steps=steps,
+            operator_max_rank=problem.operator_max_rank, status, message, max_error, strict_basis_bytes, completed_steps=length(records), requested_steps=steps,
             kernel_seconds=sum(r -> r.kernel_seconds, records; init=0.0),
             compile_seconds=sum(r -> r.compile_seconds, records; init=0.0),
             steps=records, samples), psi
@@ -403,58 +408,111 @@ end
 
 # --------------------------------------------------------- flagged memory case
 
-"""
-    memory_probe(bond; repeats=3)
+"""Long-range Hamiltonian with `group` consecutive spins fused on every leaf."""
+function _grouped_operator(depth::Int, group::Int)
+    t = binary_topology(depth)
+    leaves = [nodeid(t, i) for i in 1:nnodes(t) if isempty(t.children[i])]
+    P = ℂ^(2^group)
+    bare = (; X=ComplexF64[0 1; 1 0], Z=ComplexF64[1 0; 0 -1], I=ComplexF64[1 0; 0 1])
+    # Spin 1 of a leaf is the fastest index, as in `_dense_hamiltonian`.
+    embedded(name, spin) = foldl((A, a) -> kron(a == spin ? bare[name] : bare.I, A), 1:group;
+                                 init=ones(ComplexF64, 1, 1))
+    matrices = Dict((name, a) => embedded(name, a) for name in (:X, :Z), a in 1:group)
+    operators = Dict(key => TensorMap(M, P ← P) for (key, M) in matrices)
+    coupling(name, distance) = name === :X ? inv(distance) : inv(distance)^2
+    terms = OpSum()
+    if group > 1
+        inside = sum(coupling(name, b - a) * matrices[(name, a)] * matrices[(name, b)]
+                     for name in (:X, :Z) for a in 1:group for b in (a + 1):group)
+        for leaf in leaves
+            terms += Term(1.0, SiteOp(leaf, :inside, TensorMap(inside, P ← P)))
+        end
+    end
+    for i in eachindex(leaves), j in (i + 1):length(leaves), a in 1:group, b in 1:group,
+        name in (:X, :Z)
+        terms += Term(coupling(name, (j - i) * group + b - a),
+            SiteOp(leaves[i], Symbol(name, a), operators[(name, a)]),
+            SiteOp(leaves[j], Symbol(name, b), operators[(name, b)]))
+    end
+    phys = Dict(leaf => P for leaf in leaves)
+    return ttno_from_opsum(terms, t, phys; hermitian=true), phys
+end
 
-One auxiliary `u - s H u` on the 8-leaf tree without ancillas, by the tree zip
-and by the exact action and block sum. `nominal` sizes use the bond ranks
-`chi (1 + w)`; `installed` sizes are what the code holds after its QR sweeps.
 """
-function memory_probe(bond::Int; repeats::Int=3)
-    t, sites = _sites(:tree, 8)
-    phys = Dict(site => spin_ops().P for site in sites)
-    H = ttno_from_opsum(_hamiltonian(sites), t, phys; hermitian=true)
+    memory_probe(bond, path; repeats=3)
+
+One auxiliary `u - s H u` on the 8-leaf tree without ancillas, by `path`
+`:zip` (tree zip) or `:block_sum` (exact action, exact sum, truncation).
+
+Bond 4 is the flagged case: the exact input of the GSE test, one spin per leaf.
+Bonds 8 and 16 put four spins on each leaf, because two-level leaves cannot
+hold those bonds. `nominal` sizes use the bond ranks `chi (1 + w)`; `installed`
+sizes are what the code holds after its QR sweeps.
+"""
+function memory_probe(bond::Int, path::Symbol; repeats::Int=3)
+    path in (:zip, :block_sum) || throw(ArgumentError("path must be zip or block_sum"))
+    group = bond in (8, 16) ? 4 : 1
+    ranks_before = nothing
+    if group == 1
+        t, sites = _sites(:tree, 8)
+        phys = Dict(site => spin_ops().P for site in sites)
+        H = ttno_from_opsum(_hamiltonian(sites), t, phys; hermitian=true)
+    else
+        H, phys = _grouped_operator(3, group)
+        t = topology(H)
+        ranks_before = _bonds(H)
+        # Hilbert-Schmidt norm of the coupled spins, without ancillas.
+        compress!(H; compression_atol=1e-14 * 5 * 2.0^(4 * group))
+    end
     u = random_ttns(Xoshiro(43), ComplexF64, t, phys, ℂ^bond)
     shift, zip_rank, kept = 0.1, 2bond, (3bond) ÷ 2
     trunc = TruncationScheme(; maxdim=kept)
     cap = SETTINGS.zip_memory_cap_bytes
-
-    zip() = zip_compress(((1.0 + 0im, nothing, u),
-            (-shift + 0im, ZipOperator(H; memory_cap_bytes=cap), u));
-        metrics=zip_exterior_metrics, zip_maxdim=zip_rank, trunc, memory_cap_bytes=cap)
     exact_sum() = exact_linear_combination([u, apply(H, u; center=t.root)], [1.0, -shift])
-    block_sum() = truncated_linear_combination(
-        [u, apply(H, u; center=t.root)], [1.0, -shift]; trunc)
+    run() = path === :zip ?
+        zip_compress(((1.0 + 0im, nothing, u),
+                      (-shift + 0im, ZipOperator(H; memory_cap_bytes=cap), u));
+            metrics=zip_exterior_metrics, zip_maxdim=zip_rank, trunc, memory_cap_bytes=cap) :
+        truncated_linear_combination([u, apply(H, u; center=t.root)], [1.0, -shift]; trunc)
 
-    state_ranks = _bonds(u)
-    operator_ranks = Dict(nodeid(t, c) => dim(virtualspace(H, c)) for (c, _) in edges(t))
+    state_ranks, operator_ranks = _bonds(u), _bonds(H)
     rank(id) = state_ranks[id] * (1 + operator_ranks[id])
     nodes = map(1:nnodes(t)) do n
         legs = Int[rank(nodeid(t, c)) for c in t.children[n]]
-        isempty(legs) && push!(legs, 2)
+        isempty(legs) && push!(legs, dim(phys[nodeid(t, n)]))
         t.parent[n] == 0 || push!(legs, rank(nodeid(t, n)))
         prod(legs) * sizeof(ComplexF64)
     end
-    target = exact_sum()
-    function measure(path)
-        try
-            path()                      # discarded warm-up
-        catch error
-            return (; status=_outcome(error), message=sprint(showerror, error))
-        end
-        runs = [(GC.gc(); @timed path()) for _ in 1:repeats]
-        out, report = last(runs).value
-        distance = norm(exact_linear_combination([out, target], [1.0, -1.0]))
-        summary = report isa Graft.ZipReport ? _zip_summary([report]) :
-            (; sweep_discarded_bound=report)
-        return (; status=:completed, kernel_seconds=[r.time - r.compile_time for r in runs],
-                allocated_bytes=[r.bytes for r in runs], distance_to_exact=distance,
-                bonds=_bonds(out), stored_bytes=_payload(out), summary...)
+    setup = (; bond, path, spins_per_leaf=group, zip_maxdim=zip_rank, retained=kept,
+        state_ranks, operator_ranks_before=ranks_before, operator_ranks,
+        nominal_block_sum=(; largest_node_bytes=maximum(nodes), total_bytes=sum(nodes)))
+    try
+        run()                           # discarded warm-up
+    catch error
+        return (; setup..., status=_outcome(error), message=sprint(showerror, error))
     end
-    return (; bond, zip_maxdim=zip_rank, retained=kept, state_ranks, operator_ranks,
-        nominal_block_sum=(; largest_node_bytes=maximum(nodes), total_bytes=sum(nodes)),
-        installed_block_sum=(; bonds=_bonds(target), total_bytes=_payload(target)),
-        zip=measure(zip), block_sum=measure(block_sum))
+    runs = [(GC.gc(); @timed run()) for _ in 1:repeats]
+    peak_rss_bytes = Int(Sys.maxrss())  # before the checks below add to it
+    out, report = last(runs).value
+    if path === :zip
+        target_norm_sq = report.target_norm_sq
+        details = _zip_summary([report])
+    else
+        target = exact_sum()
+        target_norm_sq = norm(target)^2
+        details = (; sweep_discarded_bound=report,
+            installed_block_sum=(; bonds=_bonds(target), total_bytes=_payload(target),
+                                 largest_node_bytes=maximum(_node_bytes, target.tensors)))
+    end
+    # Distance to u - s H u from contractions; resolves about 1e-8 of its norm.
+    action = Graft.Contractions.build_env(EnvCache(t), u, H, out, t.root, 0)
+    overlap = inner(out, u) - shift * action
+    distance = target_norm_sq === nothing ? nothing :
+        sqrt(max(0.0, target_norm_sq + norm(out)^2 - 2 * real(overlap)))
+    return (; setup..., status=:completed, message=nothing,
+        kernel_seconds=[r.time - r.compile_time for r in runs],
+        allocated_bytes=[r.bytes for r in runs], peak_rss_bytes,
+        distance_to_exact=distance, bonds=_bonds(out), stored_bytes=_payload(out), details...)
 end
 
 # ----------------------------------------------------------------------- JSON
