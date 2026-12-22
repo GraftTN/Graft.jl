@@ -424,7 +424,8 @@ carry no weights, it is the norm of the frame. Each vector has its own scale.
 
 - *Why this scale.* Vectors are canonical, so a center tensor has the norm of its
   vector at every node, edge and end, and unitary changes of any bond basis leave
-  it alone. Contractions of such tensors have errors of a few eps of it. The norm
+  it alone. Contractions of such tensors have errors of a few eps of it (zero-weight
+  columns reached 7.5 eps on chains of 24 nodes after random gauges and moves). The norm
   of a column is no substitute: if the column vanishes by cancellation, its
   computed norm is 0 or 1e-17 depending on the gauge, and nothing in it reveals
   that it is roundoff.
