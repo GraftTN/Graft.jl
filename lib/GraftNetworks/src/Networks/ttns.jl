@@ -146,12 +146,18 @@ the orthogonality center, so the bound follows from the triangle inequality
 over the sequence of locally optimal truncations.
 """
 function truncate_sweep!(ψ::TTNS, ts::TruncationScheme; cache=nothing)
+    return _truncate_sweep!(ψ, ts, cache, nothing)
+end
+
+function _truncate_sweep!(ψ::TTNS, ts::TruncationScheme, cache, discarded)
     t = ψ.topo
     ψ.center == t.root ||
         throw(ArgumentError("truncate_sweep! requires the center at the root"))
     total = 0.0
     descend!(n::Int) = for m in t.children[n]
-        total += _move_center_edge_trunc!(ψ, m, ts, cache)
+        loss = _move_center_edge_trunc!(ψ, m, ts, cache)
+        discarded === nothing || (discarded[m] = loss)
+        total += loss
         descend!(m)
         _move_center_edge!(ψ, n, cache)
     end
