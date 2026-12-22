@@ -302,3 +302,4 @@ end
 
 include("local_expectation.jl")
 include("tree_zip.jl")
+include("zip_interior.jl")

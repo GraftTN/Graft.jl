@@ -1,10 +1,10 @@
 module TreeZipTests
 
 using Test
-using Random: Xoshiro
+using Random: Xoshiro, randn
 using GraftFoundation: TensorMap, TreeTopology, TruncationScheme, absorb_on_leg,
     childslot, dim, dual, flip, id, mps_topology, nodeindex, norm, numind, ⊗, ←, ℂ
-using GraftNetworks: TTNS, ZipOperator, ZipMemoryError, center, check_arrows,
+using GraftNetworks: TTNS, TTNO, ZipOperator, ZipMemoryError, center, check_arrows,
     move_center!, virtualspace, zip_compress
 using GraftContractions: zip_exterior_metrics
 using GraftSymbolic: OpSum, SiteOp, Term, fermion_ops_z2, spin_ops
@@ -227,7 +227,108 @@ function check_growth(T)
     @test sum(c -> c.sweep_discarded_norm, swept.cuts) == swept.sweep_discarded_bound
 end
 
+function random_operator(rng, T, t, phys, W)
+    tensors = map(eachindex(t.ids)) do n
+        children = fill(W, length(t.children[n]))
+        parent = n == t.root ? oneunit(W) : W
+        if haskey(phys, t.ids[n])
+            P = phys[t.ids[n]]
+            push!(children, P)
+            parent = P ⊗ parent
+        end
+        randn(rng, T, reduce(⊗, children) ← parent)
+    end
+    return TTNO(t, tensors; ishermitian=false)
+end
+
+function check_lossless(T)
+    t = mps_topology(4)
+    phys = Dict(s => ℂ^2 for s in t.ids)
+    config = (; metrics=zip_exterior_metrics, memory_cap_bytes=ZIP_MEMORY_CAP)
+    for seed in 1:50
+        rng = Xoshiro(seed)
+        x = random_ttns(rng, T, t, phys, ℂ^4)
+        z = random_ttns(rng, T, t, phys, ℂ^4)
+        for terms in (((one(T), nothing, x),),
+                      ((one(T), nothing, x), (T(-0.35), nothing, z)))
+            _, r = zip_compress(terms; config..., zip_maxdim=16, trunc=TruncationScheme(maxdim=16))
+            @test r.zip_loss_unresolved && isnothing(r.zip_loss_sq) && isnothing(r.zip_residual_norm)
+        end
+
+        # The raw panel is wider than the work cap but its span is not.
+        y = random_ttns(rng, T, t, phys, ℂ^3)
+        out, r = zip_compress(((one(T), nothing, y), (T(2), nothing, copy(y)));
+            config..., zip_maxdim=3, trunc=TruncationScheme(maxdim=3))
+        @test all(c -> !c.range_clipped, r.cuts) && r.exterior_contractions == 0
+        @test r.zip_loss_unresolved && isnothing(r.zip_loss_sq) && isnothing(r.zip_residual_norm)
+        @test norm(to_dense(out) - 3 * to_dense(y)) <= 3 * ZIP_TOL
+
+        # At a four-site cut, the target Schmidt rank is at most four,
+        # even though the six-column local map can require a weighted SVD.
+        v = random_ttns(rng, T, t, phys, ℂ^2)
+        H = ZipOperator(random_operator(rng, T, t, phys, ℂ^2); memory_cap_bytes=ZIP_MEMORY_CAP)
+        _, r = zip_compress(((one(T), H, v), (T(-0.5), nothing, v));
+            config..., zip_maxdim=4, trunc=TruncationScheme(maxdim=4))
+        @test r.zip_loss_unresolved && isnothing(r.zip_loss_sq) && isnothing(r.zip_residual_norm)
+    end
+end
+
+@testset "Supplied Gram and exact zero" begin
+    (; state) = schmidt_fixture(Float64)
+    terms = ((1.0, nothing, state),)
+    config = (; metrics=zip_exterior_metrics, memory_cap_bytes=ZIP_MEMORY_CAP,
+               zip_maxdim=2, trunc=TruncationScheme(maxdim=2))
+    for g in (1 - 1e-14, 1 + 1e-14)
+        _, r = zip_compress(terms; config..., gram=fill(g, 1, 1))
+        @test r.target_norm_sq == g && r.zip_loss_unresolved
+        @test r.zip_loss_sq === r.zip_residual_norm === nothing
+    end
+    @test_throws "negative squared zip loss beyond roundoff" zip_compress(
+        terms; config..., gram=fill(0.9, 1, 1))
+    @test_throws "complex coefficient" zip_compress(((1im, nothing, state),); config...)
+    out, r = zip_compress(((0.0, nothing, state),); config...)
+    @test iszero(norm(out)) && !r.target_unresolved && !r.zip_loss_unresolved
+    @test r.zip_loss_sq == r.zip_residual_norm == 0.0
+    _, r = zip_compress(((1.0, nothing, state), (-1.0, nothing, copy(state))); config...)
+    @test r.target_unresolved && r.zip_loss_unresolved && isnothing(r.zip_residual_norm)
+end
+
+@testset "Refusals report the whole caller budget" begin
+    (; state) = schmidt_fixture(Float64)
+    terms = ((1.0, nothing, state),)
+    t = TreeTopology(:r, [:r => :j, :j => :b, :j => :c, :j => :d])
+    phys = Dict(s => ℂ^2 for s in (:r, :b, :c, :d))
+    x = random_ttns(Xoshiro(1), Float64, t, phys, ℂ^2)
+    H = ZipOperator(random_operator(Xoshiro(2), Float64, t, phys, ℂ^4);
+                    memory_cap_bytes=ZIP_MEMORY_CAP)
+    for (stage, sources, rank) in ((:panel, terms, 1), (:weighted_svd, terms, 1),
+            (:canonical_sweep, terms, 2), (:double_layer, ((1.0, H, x),), 1))
+        @testset "$stage" begin
+            config = (; metrics=zip_exterior_metrics, zip_maxdim=rank, trunc=TruncationScheme(maxdim=1))
+            if stage === :panel
+                # Two copies of the 2×2 leaf panel, before taking its span.
+                needed = 2 * 2 * 2 * sizeof(Float64)
+            else
+                # The optimized four-layer junction fits 256 KiB; a fixed
+                # sibling-first fold would require more than 1 MiB.
+                _, r = zip_compress(sources; config..., memory_cap_bytes=256 * 1024)
+                needed = r.memory.peak_bytes
+            end
+            e = try
+                zip_compress(sources; config..., memory_cap_bytes=needed - 1)
+            catch err
+                err
+            end
+            @test e isa ZipMemoryError
+            @test e.stage === stage
+            @test e.memory_cap_bytes == needed - 1
+            @test e.requested_bytes == needed
+        end
+    end
+end
+
 @testset "Tree zip ($T)" for T in (Float64, ComplexF64)
+    @testset "Lossless diagnostics across seeds" check_lossless(T)
     @testset "Unclipped sums" begin
         check_unclipped(T)
     end
