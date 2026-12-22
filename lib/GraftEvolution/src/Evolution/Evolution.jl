@@ -36,6 +36,7 @@ export Evolver, step!, evolve!, CorrelatorSeries, correlator, correlator_series,
     TDVP1, TDVP2, TDVP1_CBE, AbstractCBE, PredictorCBE,
     PredictorLegacyCBE, NaiveCBE, LGVDCBE, CBESelectionInfo, LGVDCBEInfo,
     GlobalKrylov, DirectKrylovBootstrap, DirectKrylovInfo,
+    AdaptiveGlobalKrylov, AdaptiveKrylovInfo, KrylovStagnation,
     TDVP1_GSE, GSEInfo, GlobalSubspaceEdgeInfo,
     GlobalSubspaceExpansionInfo, gse_enrich!, TDVP1_LSE, TEBD,
     BasisUpdateGalerkin, BUG, FixedBUG, AbstractBUGOrder,
@@ -205,6 +206,8 @@ include("cbe.jl")
 include("tdvp.jl")
 include("global_krylov.jl")
 include("direct_krylov.jl")
+include("adaptive_krylov_reduced.jl")
+include("adaptive_krylov.jl")
 include("linear_solve.jl")
 include("gse_bootstrap.jl")
 include("subspace_expansion.jl")
