@@ -4,8 +4,8 @@ Diagnostics of one nonzero adaptive global Krylov step. `status` is
 the time error. `last_delta` is unavailable at dimension one.
 
 `direction_zips` contains the accepted directions only. `breakdown_zip`
-records a proposal with no numerically resolvable new direction. This
-includes unresolved cancellation, not a claim of exact invariance.
+records an unclipped proposal with no numerically resolvable new direction,
+not a claim of exact invariance.
 `output_zip` describes the final assembly. `basis_bytes` and `operator_bytes`
 are retained tensor payloads outside the zip workspace, not process RSS.
 
@@ -60,6 +60,12 @@ early stabilization. A zero or failed step leaves the state untouched and
 clears `last_info`. A nonzero step preserves the propagated amplitude and records
 an [`AdaptiveKrylovInfo`](@ref) on success.
 
+The trial norm check uses the prepared operator's RMS singular value as a
+cancellation guard, not an error bound. It can underestimate the action
+scale on a small subspace and admit roundoff directions. A tiny trial after
+range clipping raises [`KrylovStagnation`](@ref), even when the squared
+Gram diagnostics cannot resolve the lost weight.
+
 `memory_cap_bytes` is the workspace cap for operator preparation and each
 zip. Supplying a separate `defect_memory_cap_bytes` enables reference-only
 direct double layers, budgeting their action Gram and contraction workspace.
@@ -96,7 +102,7 @@ function _agk_check(ev::AdaptiveGlobalKrylov, psi::TTNS, H::TTNO, times)
         throw(ArgumentError("step_rtol must be nonnegative or nothing"))
 end
 
-# Exact operator QR puts the Hilbert-Schmidt norm at the root. Use the
+# The prepared operator has its Hilbert-Schmidt norm at the root. Use the
 # RMS singular value as a scale, not a bound: spectator identities should
 # not inflate the roundoff floor exponentially with the number of sites.
 function _agk_action_scale(op::ZipOperator, seed::TTNS)
@@ -117,14 +123,10 @@ function _agk_extend!(ev, p, basis, op, action_scale)
         memory_cap_bytes=ev.memory_cap_bytes)
     resolution = _agk_trial_resolution(a, nnodes(trial), action_scale)
     magnitude = norm(trial)
-    # A clipped local map need not remove weight from the projected sum.
-    # For a tiny trial require cancellation in the target, the global loss
-    # and every clipped tail before allowing numerical breakdown.
-    cancelled = magnitude <= resolution && report.target_unresolved &&
-                report.zip_loss_unresolved
+    # Squared Gram diagnostics can miss a lost direction whose amplitude
+    # is still resolvable. They cannot certify breakdown after clipping.
     clipped = report.sweep_discarded_bound > resolution ||
-              any(cut -> cut.range_clipped && !(cancelled && cut.tail_unresolved),
-                  report.cuts)
+              any(cut -> cut.range_clipped, report.cuts)
     status, pivot = _agk_admit!(p, magnitude, resolution, ev.gram_rtol, clipped) do
         r = center(trial)
         update_tensor!(trial, r, trial[r] / magnitude)

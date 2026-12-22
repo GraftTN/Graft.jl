@@ -113,6 +113,30 @@ function check_clipped_comb(psi, H, matrix)
     @test gk.last_info.assembly_distance_sq > 0 && check_arrows(out)
 end
 
+function check_weak_directions()
+    t = mps_topology(4)
+    sites = [Symbol(:site, i) for i in 1:4]
+    spin = spin_ops()
+    phys = Dict(site => spin.P for site in sites)
+    seed = product_ttns(ComplexF64, t, Dict(site => [1, 0] for site in sites))
+    flips = [SiteOp(site, :X, spin.X) for site in sites]
+    for (K, g) in ((1.0, 1e-8), (1.0, 1e-7), (1e3, 3e-5))
+        terms = OpSum() + Term(2K, SiteOp(first(sites), :I, spin.I)) + Term(g, flips...)
+        for i in 1:3
+            terms += Term(0.37i * K, SiteOp(sites[i], :Z, spin.Z),
+                          SiteOp(sites[i+1], :Z, spin.Z))
+        end
+        # The exact projected residual is g|1111>. Its squared weight can
+        # vanish in the Gram subtraction while g itself is well resolved.
+        H = ttno_from_opsum(terms, t, phys; hermitian=true)
+        psi = copy(seed)
+        gk = propagator(; work=1)
+        @test_throws KrylovStagnation step!(gk, psi, H, -1.0im)
+        @test psi.tensors == seed.tensors && center(psi) == center(seed)
+        @test gk.last_info === nothing
+    end
+end
+
 function check_eigenseed(n)
     t = mps_topology(n)
     spin = spin_ops()
@@ -130,12 +154,12 @@ function check_eigenseed(n)
     z = -0.1im
     if n == 4
         H = ttno_from_opsum(terms, t, phys; hermitian=true)
+        # Operator preparation removes the null channel before the cap binds.
         gk = propagator(; work=1)
         out = step!(gk, copy(plus), H, z)
         report = gk.last_info.breakdown_zip
         @test gk.last_info.status === :numerical_breakdown && gk.last_info.dimension == 1
-        @test report.target_unresolved && report.zip_loss_unresolved
-        @test any(c -> c.range_clipped && c.tail_unresolved, report.cuts)
+        @test all(c -> !c.range_clipped, report.cuts)
         @test matches(to_dense(out), exp(-shift * z) * to_dense(plus))
         gk.memory_cap_bytes = 1
         @test_throws ZipMemoryError step!(gk, out, H, z)
@@ -293,6 +317,7 @@ end
         end
         @testset "Physical-leg-free junction ($T)" check_junction(T)
     end
+    @testset "Clipped weak directions" check_weak_directions()
     @testset "Cancellation inside the action" for n in (4, 6)
         check_eigenseed(n)
     end
