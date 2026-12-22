@@ -23,7 +23,12 @@ struct ZipOperator{S<:ElementarySpace,T<:Number}
             scratch = 6 * _zip_bytes(work[n]) + 3 * _zip_bytes(work[p])
             peak = max(peak, _zip_admit(t, n, :operator_qr,
                                          stored + scratch, memory_cap_bytes))
-            _qr_canonicalize_edge!(work, n)
+            original = work[n]
+            Q, link = left_orth(_compression_unfold(original); alg=:qr)
+            work.tensors[n] = _restore_compression_unfold(Q, original)
+            # Preserve the raw sandwich when QR turns a dual TTNO edge
+            # primal. The bend belongs on the detached link exactly once.
+            _absorb_compression_factor!(work, n, pivotal_link(link))
         end
         return new{S,T}(work, Int(sum(_zip_bytes, work.tensors)), peak)
     end
