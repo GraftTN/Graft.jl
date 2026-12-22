@@ -7,7 +7,7 @@ these types, nothing here contracts environments).
 """
 module Networks
 
-using LinearAlgebra: axpy!, diag
+using LinearAlgebra: Hermitian, axpy!, diag, eigen!
 using ..Backend
 using ..Backend: SpaceMismatch, scalartype, spacetype
 using ..Trees
@@ -16,6 +16,8 @@ export TTNS, TTNO, TTNDO, topology, center, hasphys, physleg, parentleg,
     physspace, virtualspace, check_arrows, move_center!, update_tensor!,
     normalize!, apply, fit!, exact_linear_combination,
     truncated_linear_combination, truncate_sweep!, global_subspace_expand!,
+    ZipOperator, ZipSource, zip_compress, ZipCutReport, ZipReport,
+    ZipMemoryEstimate, ZipMemoryError,
     apply_local, ishermitian,
     invalidate_node!, invalidate_edge!, pivotal_link, compress!,
     TTNOCompressionSectorReport,
@@ -33,6 +35,7 @@ include("ttno.jl")
 include("ttno_compression.jl")
 include("apply.jl")
 include("linear_combination.jl")
+include("tree_zip.jl")
 include("global_subspace_expansion.jl")
 include("bug_frames.jl")
 

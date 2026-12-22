@@ -57,8 +57,9 @@ export EnvCache, env!, build_env, invalidate_node!, invalidate_edge!,
     cache_diagnostics,
     env_cache_stats,
     with_workspace_map,
-    PlanWorkspace, workspace_map, workspace_stats, inner, expect, eff_h1,
-    eff_h0, eff_h2, two_site_tensor, two_site_space, split_two_site!, expand!,
+    PlanWorkspace, workspace_map, workspace_stats, inner, expect,
+    zip_exterior_metrics, eff_h1, eff_h0, eff_h2,
+    two_site_tensor, two_site_space, split_two_site!, expand!,
     OrientedTwoSiteFactorFrame, oriented_two_site_factor_frame,
     contract_oriented_two_site, contract_source_factor,
     contract_target_factor, contract_projected_two_site,
@@ -74,6 +75,7 @@ include("two_site_factor_frame.jl")
 include("expansion.jl")
 include("expectation.jl")
 include("fit.jl")
+include("zip_exterior.jl")
 include("bug_fields.jl")
 
 end # module Contractions
