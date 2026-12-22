@@ -1,4 +1,14 @@
-"""Per-edge diagnostics for paper-style global subspace expansion."""
+"""
+Per-edge diagnostics for paper-style global subspace expansion.
+
+Ranks describe the installed bond; `capacity_loss` counts directions selected
+in the first sweep (`rank_tentative`) that the row spaces at the two ends of
+the final bonds could not hold. `selected_from` is the endpoint (`:child` or
+`:parent`) whose frame was enlarged, `direction` the orientation of the whole
+sweep. `ancillary_projection_error` is the largest ancillary 2-norm lost at
+this edge; compare it with `ancillary_complement_norm`, the largest ancillary
+norm outside the state basis before selection.
+"""
 struct GlobalSubspaceEdgeInfo
     edge::Pair{Symbol,Symbol}
     direction::Symbol
@@ -7,14 +17,28 @@ struct GlobalSubspaceEdgeInfo
     rank_added::Int
     state_embedding_error::Float64
     ancillary_projection_error::Float64
+    selected_from::Symbol
+    rank_tentative::Int
+    capacity_loss::Int
+    ancillary_complement_norm::Float64
 end
 
-"""Diagnostics for one complete synchronous global-subspace sweep."""
+"""
+Diagnostics for one complete global-subspace expansion after its ranks were
+reconciled. The projection errors are the total 2-norm each ancillary lost to
+the installed bonds; the compression error made while generating an ancillary
+is reported separately in `GSEInfo.ancillary_truncation_errors`.
+`state_embedding_error` bounds the 2-norm change of the state, and `sweeps`
+counts selection sweeps (more than one when bond capacities were binding).
+"""
 struct GlobalSubspaceExpansionInfo
     reverse::Bool
     edges::Vector{GlobalSubspaceEdgeInfo}
     state_embedding_error::Float64
     ancillary_projection_error::Float64
+    ancillary_projection_errors::Vector{Float64}
+    capacity_loss::Int
+    sweeps::Int
 end
 
 """Diagnostics from ancillary construction, GSE enrichment, and TDVP1."""
@@ -40,8 +64,10 @@ end
 
 Paper-style Yang--White global-subspace-expansion TDVP.  Before each TDVP1
 step, construct the literal global ancillary sequence
-`(I - ancillary_shift * H)^n * psi`, select its bond complements in one
-synchronous tree sweep, and embed `psi` in the common enlarged manifold.
+`(I - ancillary_shift * H)^n * psi`, select its bond complements in
+synchronous tree sweeps, and embed `psi` in the common enlarged manifold. The
+enlarged ranks fit the row spaces at both ends of every bond; a state whose own
+bonds do not fit is rejected (see `GraftNetworks.global_subspace_expand!`).
 `ancillary_shift` is an explicit caller-owned construction parameter and is
 never inferred from the propagation step `dz`.
 
@@ -254,6 +280,10 @@ function _gse_expansion_info(t::TreeTopology, report)
             edge.rank_added,
             edge.state_embedding_error,
             edge.ancillary_projection_error,
+            edge.selected_from,
+            edge.rank_tentative,
+            edge.capacity_loss,
+            edge.ancillary_complement_norm,
         )
         for edge in report.edges
     ]
@@ -262,6 +292,9 @@ function _gse_expansion_info(t::TreeTopology, report)
         edges,
         report.state_embedding_error,
         report.ancillary_projection_error,
+        report.ancillary_projection_errors,
+        report.capacity_loss,
+        report.sweeps,
     )
 end
 

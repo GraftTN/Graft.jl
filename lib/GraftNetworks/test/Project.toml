@@ -1,13 +1,18 @@
 [deps]
 GraftFoundation = "b817f51d-645c-48d5-8696-150514b96021"
 GraftNetworks = "9722b9cb-9502-4464-b3ad-04909505de0f"
+GraftTestUtils = "ca295596-40f3-4873-8d36-314fc3dd78df"
+Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [sources]
 GraftFoundation = {path = "../../GraftFoundation"}
 GraftNetworks = {path = ".."}
+GraftTestUtils = {path = "../../GraftTestUtils"}
 
 [compat]
 GraftFoundation = "0.1.1"
 GraftNetworks = "0.1.1"
+GraftTestUtils = "0.1.1"
+Random = "1.11"
 julia = "1.11"

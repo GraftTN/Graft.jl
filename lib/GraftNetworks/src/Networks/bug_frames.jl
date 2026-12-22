@@ -288,16 +288,23 @@ struct BUGTruncationReport{Q,R<:Real}
     discarded_bound::R
 end
 
-function _bug_edge_needs_squeeze(A::AbstractTensorMap, k::Int)
-    cod = codomain(A)
-    dom = domain(A)
-    S = spacetype(A)
-    other_factors = (
+"""
+Fused space of every leg of `W` except codomain leg `k`: the row space available
+to a QR that opens leg `k`. Its sector `dual(q)` carries sector `q` of that leg.
+"""
+function _structural_corange(W, k::Int)
+    cod, dom = codomain(W), domain(W)
+    S = spacetype(W)
+    others = (
         (cod[j] for j in 1:length(cod) if j != k)...,
         (dual(dom[j]) for j in 1:length(dom))...,
     )
-    other_fused = isempty(other_factors) ? oneunit(S) : fuse(ProductSpace{S}(other_factors))
-    leg_dom = dual(cod[k])
+    return isempty(others) ? oneunit(S) : fuse(ProductSpace{S}(others))
+end
+
+function _bug_edge_needs_squeeze(A::AbstractTensorMap, k::Int)
+    other_fused = _structural_corange(A, k)
+    leg_dom = dual(codomain(A)[k])
     return any(q -> dim(other_fused, q) < dim(leg_dom, q), sectors(leg_dom))
 end
 
