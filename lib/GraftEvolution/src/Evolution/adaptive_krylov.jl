@@ -3,8 +3,9 @@ Diagnostics of one nonzero adaptive global Krylov step. `status` is
 `:stabilized`, `:dimension_limit`, or `:numerical_breakdown`, not a bound on
 the time error. `last_delta` is unavailable at dimension one.
 
-`direction_zips` contains the accepted directions only. An unsuccessful
-untruncated expansion probe is recorded separately in `breakdown_zip`.
+`direction_zips` contains the accepted directions only. `breakdown_zip`
+records a proposal with no numerically resolvable new direction. This
+includes unresolved cancellation, not a claim of exact invariance.
 `output_zip` describes the final assembly. `basis_bytes` and `operator_bytes`
 are retained tensor payloads outside the zip workspace, not process RSS.
 
@@ -55,8 +56,8 @@ only the final state uses `output_trunc`. Both retained caps must fit
 `krylovdim` is a work limit. `gram_rtol` thresholds the squared independent
 component of a unit proposal. `step_rtol` thresholds the relative change of
 successive Galerkin solutions at the same increment; use `nothing` to disable
-early stabilization. A zero step leaves the state untouched and clears
-`last_info`. A nonzero step preserves the propagated amplitude and records
+early stabilization. A zero or failed step leaves the state untouched and
+clears `last_info`. A nonzero step preserves the propagated amplitude and records
 an [`AdaptiveKrylovInfo`](@ref) on success.
 
 `memory_cap_bytes` is the workspace cap for operator preparation and each
@@ -95,7 +96,18 @@ function _agk_check(ev::AdaptiveGlobalKrylov, psi::TTNS, H::TTNO, times)
         throw(ArgumentError("step_rtol must be nonnegative or nothing"))
 end
 
-function _agk_extend!(ev, p, basis, op)
+# Exact operator QR puts the Hilbert-Schmidt norm at the root. Use the
+# RMS singular value as a scale, not a bound: spectator identities should
+# not inflate the roundoff floor exponentially with the number of sites.
+function _agk_action_scale(op::ZipOperator, seed::TTNS)
+    scale = norm(op.operator[topology(seed).root])
+    for n in 1:nnodes(seed)
+        hasphys(seed, n) && (scale /= sqrt(dim(physspace(seed, n))))
+    end
+    return scale
+end
+
+function _agk_extend!(ev, p, basis, op, action_scale)
     j = length(basis)
     a = _agk_projection_coefficients(p, j)
     sources = ((one(eltype(a)), op, basis[j]),
@@ -103,10 +115,16 @@ function _agk_extend!(ev, p, basis, op)
     trial, report = zip_compress(sources; metrics=zip_exterior_metrics,
         zip_maxdim=ev.zip_maxdim, trunc=ev.basis_trunc,
         memory_cap_bytes=ev.memory_cap_bytes)
-    resolution = _agk_trial_resolution(a, nnodes(trial))
+    resolution = _agk_trial_resolution(a, nnodes(trial), action_scale)
     magnitude = norm(trial)
-    clipped = any(cut -> cut.range_clipped, report.cuts) ||
-              report.sweep_discarded_bound > resolution
+    # A clipped local map need not remove weight from the projected sum.
+    # For a tiny trial require cancellation in the target, the global loss
+    # and every clipped tail before allowing numerical breakdown.
+    cancelled = magnitude <= resolution && report.target_unresolved &&
+                report.zip_loss_unresolved
+    clipped = report.sweep_discarded_bound > resolution ||
+              any(cut -> cut.range_clipped && !(cancelled && cut.tail_unresolved),
+                  report.cuts)
     status, pivot = _agk_admit!(p, magnitude, resolution, ev.gram_rtol, clipped) do
         r = center(trial)
         update_tensor!(trial, r, trial[r] / magnitude)
@@ -136,7 +154,7 @@ function _agk_action_gram(basis, op::ZipOperator, cap::Int)
 end
 
 function _agk_assemble(ev, p, basis, beta, x, delta, status, directions,
-                       breakdown, sandwiches, operator_bytes, C)
+                       breakdown, sandwiches, operator_bytes, C, action_scale)
     k = length(x.column)
     S = view(p.S, 1:k, 1:k)
     L = LinearAlgebra.LowerTriangular(view(p.L, 1:k, 1:k))
@@ -150,7 +168,7 @@ function _agk_assemble(ev, p, basis, beta, x, delta, status, directions,
     distance = _agk_assembly_distance_sq(S, c, overlaps, norm(out))
     defect = if C !== nothing
         _, T = _agk_reduced(p, k)
-        _agk_defect_sq(L, view(C, 1:k, 1:k), T, q)
+        _agk_defect_sq(view(C, 1:k, 1:k), T, q, c, action_scale, nnodes(out))
     end
     basis_bytes = sum(sizeof(eltype(v)) * dim(space(A))
                       for v in view(basis, 1:k) for A in v.tensors)
@@ -176,9 +194,9 @@ function _agk_evaluate(ev::AdaptiveGlobalKrylov, psi::TTNS, H::TTNO,
     seed = move_center!(copy(psi), root)
     update_tensor!(seed, root, seed[root] / beta)
     basis = [seed]
-    # Use one operator gauge for the sandwich, zip and double layer. In
-    # particular the QR absorbs the pivotal link of a dual operator bond.
+    # Use one operator gauge for the sandwich, zip and double layer.
     op = ZipOperator(H; memory_cap_bytes=ev.memory_cap_bytes)
+    action_scale = _agk_action_scale(op, seed)
     T = eltype(psi)
     p = _AGKProjection(T, ev.krylovdim)
     values = Vector{_AGKExponential{T,real(T)}}(undef, length(times))
@@ -203,7 +221,7 @@ function _agk_evaluate(ev::AdaptiveGlobalKrylov, psi::TTNS, H::TTNO,
         end
         filter!(i -> statuses[i] === nothing, active)
         isempty(active) && break
-        status, report = _agk_extend!(ev, p, basis, op)
+        status, report = _agk_extend!(ev, p, basis, op, action_scale)
         if status === :numerical_breakdown
             breakdown = report
             statuses[active] .= status
@@ -217,15 +235,13 @@ function _agk_evaluate(ev::AdaptiveGlobalKrylov, psi::TTNS, H::TTNO,
         iszero(times[i]) && return copy(psi), nothing
         _agk_assemble(ev, p, basis, beta, values[i], deltas[i], statuses[i],
                       directions, breakdown, sandwiches,
-                      op.storage_bytes, C)
+                      op.storage_bytes, C, action_scale)
     end
 end
 
 function step!(ev::AdaptiveGlobalKrylov, psi::TTNS, H::TTNO, dz::Number)
-    if iszero(dz)
-        ev.last_info = nothing
-        return psi
-    end
+    ev.last_info = nothing
+    iszero(dz) && return psi
     result, info = only(_agk_evaluate(ev, psi, H, [dz]))
     _replace_state!(psi, result)
     ev.last_info = info

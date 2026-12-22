@@ -18,8 +18,11 @@ function _agk_append!(p::_AGKProjection, s::AbstractVector, gram_rtol::Real)
     L = LinearAlgebra.LowerTriangular(view(p.L, 1:j, 1:j))
     h = L \ s
     pivot = 1 - sum(abs2, h)
-    isfinite(pivot) && pivot >= 0 ||
+    # 1 - h'h is a difference of unit-scale quantities at dependence.
+    floor = 64 * j * eps(typeof(pivot))
+    isfinite(pivot) && pivot >= -floor ||
         throw(DomainError(pivot, "invalid adaptive Krylov Gram pivot"))
+    pivot <= floor && return zero(pivot)
     pivot > gram_rtol || return pivot
     p.S[1:j, j+1] .= s
     p.S[j+1, 1:j] .= conj.(s)
@@ -53,10 +56,11 @@ function _agk_projection_coefficients(p::_AGKProjection, j::Int)
     return L' \ (L \ view(p.A, 1:j, j))
 end
 
-# Near cancellation, ||Hv_j|| ≈ ||V a|| ≤ sum(abs, a). Work with the
-# *amplitude* at the zip root, not the much coarser squared-Gram difference.
-function _agk_trial_resolution(a::AbstractVector, nodes::Int)
-    return 32 * (nodes + length(a)) * eps(real(eltype(a))) * sum(abs, a)
+# Cancellation can happen inside Hv_j as well as between Hv_j and Va.
+# Compare amplitudes, not the coarser difference of squared Gram norms.
+function _agk_trial_resolution(a::AbstractVector, nodes::Int, action_scale::Real)
+    return 32 * (nodes + length(a)) * eps(real(eltype(a))) *
+           (action_scale + sum(abs, a))
 end
 
 # Delay normalization and all overlaps until the norm check passes.
@@ -115,11 +119,9 @@ function _agk_status(j::Int, limit::Int, delta::Union{Nothing,Real},
 end
 
 # A cancellation-limited contraction does not establish zero loss.
-function _agk_squared_difference(value::Real, scale::Real, j::Int)
-    floor = 64 * j * eps(typeof(value)) * scale
-    isfinite(value) && isfinite(scale) && value >= -floor ||
-        throw(DomainError(value, "invalid adaptive Krylov squared distance"))
-    return value > floor ? value : nothing
+function _agk_squared_difference(value::Real, scale::Real, terms::Int)
+    floor = 64 * terms * eps(typeof(value)) * scale
+    return isfinite(value) && value > floor ? value : nothing
 end
 
 function _agk_assembly_distance_sq(S::AbstractMatrix, c::AbstractVector,
@@ -129,9 +131,14 @@ function _agk_assembly_distance_sq(S::AbstractMatrix, c::AbstractVector,
     return _agk_squared_difference(total - cross, total + abs(cross), length(c))
 end
 
-function _agk_defect_sq(L::LinearAlgebra.LowerTriangular, C::AbstractMatrix,
-                         T::AbstractMatrix, q::AbstractVector)
-    full = real(dot(q, ((L \ C) / L') * q))
+function _agk_defect_sq(C::AbstractMatrix, T::AbstractMatrix, q::AbstractVector,
+                         c::AbstractVector, action_scale::Real, nodes::Int)
+    # c = L' \ q. Even a diagonal C entry can have lost all its digits in
+    # the double layer. Scale the subtraction before that cancellation.
+    full = real(dot(c, C * c))
     reduced = sum(abs2, T * q)
-    return _agk_squared_difference(full - reduced, full + reduced, length(q))
+    weights = abs.(c)
+    scale = max(dot(weights, abs.(C) * weights), abs2(action_scale * sum(weights))) +
+            sum(abs2, abs.(T) * abs.(q))
+    return _agk_squared_difference(full - reduced, scale, nodes + length(q))
 end

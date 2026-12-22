@@ -75,7 +75,7 @@ _agk_matches(actual, target) = norm(actual - target) <= 1e-10 * max(1, norm(targ
             distance = E._agk_assembly_distance_sq(p.S, c, V' * out, norm(out))
             @test _agk_matches(distance, norm(out - V * c)^2)
             C = (H * V)' * (H * V)
-            defect = E._agk_defect_sq(L, C, reduced, q)
+            defect = E._agk_defect_sq(C, reduced, q, c, norm(H) / 2, 1)
             @test _agk_matches(defect, norm(H * (V * c) - [reduced * q; 0])^2)
         end
     end
@@ -101,7 +101,7 @@ _agk_matches(actual, target) = norm(actual - target) <= 1e-10 * max(1, norm(targ
         p.A[1, 1] = dot(v, H * v)
         a = E._agk_projection_coefficients(p, 1)
         residual = H * v - only(a) * v
-        resolution = E._agk_trial_resolution(a, 1)
+        resolution = E._agk_trial_resolution(a, 1, norm(H) / sqrt(2))
         for magnitude in (norm(residual), eps(only(a)))
             status, pivot = E._agk_admit!(p, magnitude, resolution, 1e-12, false) do
                 error("attempted to normalize an unresolved eigenseed residual")
@@ -110,7 +110,12 @@ _agk_matches(actual, target) = norm(actual - target) <= 1e-10 * max(1, norm(targ
         end
         status, _ = E._agk_admit!(() -> [1.0], p, 1.0, resolution, 1e-12, true)
         @test status === :stagnation
-        @test E._agk_append!(p, [1 - eps()], 1e-12) <= 1e-12
+        for s in (1 - eps(), 1 + eps())
+            status, pivot = E._agk_admit!(() -> [s], p, 1.0, resolution, 0.0, false)
+            @test status === :numerical_breakdown && iszero(pivot)
+            status, _ = E._agk_admit!(() -> [s], p, 1.0, resolution, 0.0, true)
+            @test status === :stagnation
+        end
         @test p.L == p.S == [1 0; 0 0]
         @test_throws DomainError E._agk_append!(p, [1.1], 1e-12)
         status, pivot = E._agk_admit!(() -> [0.0], p, 1e-10, resolution, 1e-12, false)

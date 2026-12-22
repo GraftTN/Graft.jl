@@ -1,7 +1,7 @@
 module AdaptiveKrylovTreeTests
 
 using Test
-using LinearAlgebra: norm, qr
+using LinearAlgebra: dot, norm, qr
 using Random: Xoshiro
 using GraftEvolution: AdaptiveGlobalKrylov, AdaptiveKrylovInfo, Evolution,
     KrylovStagnation, step!
@@ -64,6 +64,8 @@ function graded_comb(T)
         Term(-0.7, SiteOp(:a, :Cd, f.Cd), SiteOp(:d, :C, f.C)) +
         Term(-0.7, SiteOp(:a, :C, f.C), SiteOp(:d, :Cd, f.Cd))
     H = ttno_from_opsum(terms, t, phys; elt=T, hermitian=true)
+    # Keep the dense oracle independent of the virtual bend under test.
+    matrix = to_dense(H)
     psi = random_ttns(Xoshiro(131), T, t, phys, f.P)
     d = nodeindex(t, :d)
     b = t.parent[d]
@@ -71,13 +73,11 @@ function graded_comb(T)
         net.tensors[b] = flip(net[b], childslot(t, b, d))
         net.tensors[d] = flip(net[d], numind(net[d]))
     end
-    return psi, H
+    return psi, H, matrix
 end
 
-function check_projected(T, fixture)
-    psi, H = fixture(T)
+function check_projected(T, psi, H, matrix)
     initial = categorical_coordinates(psi)
-    matrix = to_dense(H)
     z = T <: Real ? -0.21 : -0.19 + 0.17im
     gk = propagator(; defect=CAP)
     out = copy(psi)
@@ -97,6 +97,83 @@ function check_projected(T, fixture)
     @test matches(info.last_delta, model.delta)
     @test matches(info.defect_sq, model.defect_sq)
     @test matches(info.gram_condition, 1.0)
+end
+
+function check_clipped_comb(psi, H, matrix)
+    v = categorical_coordinates(psi)
+    residual = matrix * v - dot(v, matrix * v) * v
+    gk = propagator(; k=2, work=1)
+    out = step!(gk, copy(psi), H, -0.21)
+    report = only(gk.last_info.direction_zips)
+    @test any(c -> c.range_clipped, report.cuts)
+    @test !report.target_unresolved && !report.zip_loss_unresolved
+    @test matches(report.target_norm_sq, norm(residual)^2)
+    @test report.zip_loss_sq > 0 && report.exterior_contractions > 0
+    @test matches(report.zip_loss_sq, norm(residual)^2 - report.zip_norm_sq)
+    @test gk.last_info.assembly_distance_sq > 0 && check_arrows(out)
+end
+
+function check_eigenseed(n)
+    t = mps_topology(n)
+    spin = spin_ops()
+    sites = [Symbol(:site, i) for i in 1:n]
+    phys = Dict(site => spin.P for site in sites)
+    plus = product_ttns(ComplexF64, t, Dict(site => [1, 1] / sqrt(2) for site in sites))
+    terms = OpSum()
+    for i in 1:n-1
+        terms += Term(-1.0, SiteOp(sites[i], :X, spin.X), SiteOp(sites[i+1], :X, spin.X))
+    end
+    for site in sites
+        terms += Term(-0.7, SiteOp(site, :X, spin.X))
+    end
+    shift = n - 1 + 0.7n
+    z = -0.1im
+    if n == 4
+        H = ttno_from_opsum(terms, t, phys; hermitian=true)
+        gk = propagator(; work=1)
+        out = step!(gk, copy(plus), H, z)
+        report = gk.last_info.breakdown_zip
+        @test gk.last_info.status === :numerical_breakdown && gk.last_info.dimension == 1
+        @test report.target_unresolved && report.zip_loss_unresolved
+        @test any(c -> c.range_clipped && c.tail_unresolved, report.cuts)
+        @test matches(to_dense(out), exp(-shift * z) * to_dense(plus))
+        gk.memory_cap_bytes = 1
+        @test_throws ZipMemoryError step!(gk, out, H, z)
+        @test gk.last_info === nothing
+    end
+
+    # H + shift*I annihilates this seed. Both Hv and the projected
+    # coefficients are now roundoff, even before the subtraction.
+    shifted = terms + Term(shift, SiteOp(first(sites), :I, spin.I))
+    H0 = ttno_from_opsum(shifted, t, phys; hermitian=true)
+    for k in (1, 4)
+        gk = propagator(; k, step_rtol=1e-8, defect=CAP)
+        out = step!(gk, copy(plus), H0, z)
+        info = gk.last_info
+        @test info.status === (k == 1 ? :dimension_limit : :numerical_breakdown)
+        @test info.dimension == info.sandwich_count == 1 && isempty(info.direction_zips)
+        @test info.defect_sq === nothing && info.defect_unresolved
+        @test matches(to_dense(out), to_dense(plus))
+    end
+end
+
+function check_norm_change()
+    # H = [0 -4.25; 1 1] on the first site: (H - I/2)^2 = -4I.
+    # At z = π the two-dimensional solution points along the seed again,
+    # but has amplitude exp(π/2), versus one at dimension one.
+    t = mps_topology(2)
+    spin = spin_ops(; elt=Float64)
+    terms = OpSum() + Term(-4.25, SiteOp(:site1, :Sp, spin.Sp)) +
+        Term(1.0, SiteOp(:site1, :Sm, spin.Sm)) + Term(1.0, SiteOp(:site1, :N, spin.N))
+    H = ttno_from_opsum(terms, t, Dict(site => spin.P for site in t.ids);
+                        elt=Float64, hermitian=false)
+    psi = product_ttns(Float64, t, Dict(site => [1, 0] for site in t.ids))
+    initial = to_dense(psi)
+    gk = propagator(; k=2, step_rtol=1e-8)
+    step!(gk, psi, H, π)
+    @test matches(to_dense(psi), exp(π / 2) * initial)
+    @test matches(gk.last_info.last_delta, 1 - exp(-π / 2))
+    @test gk.last_info.status === :dimension_limit
 end
 
 function check_times()
@@ -205,10 +282,21 @@ end
         @test matches(C, (M' * M)[1, 1] * (M' * M))
     end
     for T in (Float64, ComplexF64)
-        @testset "Non-Hermitian chain ($T)" check_projected(T, chain)
-        @testset "Graded comb ($T)" check_projected(T, graded_comb)
+        @testset "Non-Hermitian chain ($T)" begin
+            psi, H = chain(T)
+            check_projected(T, psi, H, to_dense(H))
+        end
+        @testset "Graded comb ($T)" begin
+            psi, H, matrix = graded_comb(T)
+            check_projected(T, psi, H, matrix)
+            check_clipped_comb(psi, H, matrix)
+        end
         @testset "Physical-leg-free junction ($T)" check_junction(T)
     end
+    @testset "Cancellation inside the action" for n in (4, 6)
+        check_eigenseed(n)
+    end
+    @testset "Norm-only change" check_norm_change()
     @testset "Independent stopping at cumulative times" check_times()
 end
 
