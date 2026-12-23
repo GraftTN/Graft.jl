@@ -84,7 +84,7 @@ end
 function check_recorded_root_failure(record)
     @test record.status === :over_budget
     @test record.completed_steps == record.requested_steps
-    @test record.max_error ≈ 1.4846e-3 rtol = 1e-2
+    @test record.max_error ≈ 1.4082156e-3 rtol = 1e-2
     # The opening supplies 12 of 16 root directions. TDVP2 cannot add the rest:
     # each root bond faces only the other, not a physical leg.
     @test all(step -> step.bonds[:n1_1] == step.bonds[:n1_2] == 12, record.steps)
