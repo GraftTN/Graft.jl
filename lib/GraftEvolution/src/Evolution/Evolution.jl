@@ -34,8 +34,8 @@ using ..Parallel: AbstractDistributedContext, distributed_broadcast!,
 export Evolver, step!, evolve!, CorrelatorSeries, correlator, correlator_series,
     supports_complex_step,
     TDVP1, TDVP2, TDVP1_CBE, AbstractCBE, PredictorCBE,
-    PredictorLegacyCBE, NaiveCBE, LGVDCBE, CBESelectionInfo, LGVDCBEInfo,
-    GlobalKrylov, DirectKrylovBootstrap, DirectKrylovInfo,
+    NaiveCBE, LGVDCBE, CBESelectionInfo, LGVDCBEInfo,
+    DirectKrylovBootstrap, DirectKrylovInfo,
     AdaptiveGlobalKrylov, AdaptiveKrylovInfo, KrylovStagnation,
     TDVP1_GSE, GSEInfo, GlobalSubspaceEdgeInfo,
     GlobalSubspaceExpansionInfo, gse_enrich!, TDVP1_LSE, TEBD,
@@ -204,7 +204,7 @@ supports_complex_step(::Type{<:Evolver}) = true
 
 include("cbe.jl")
 include("tdvp.jl")
-include("global_krylov.jl")
+include("state_update.jl")
 include("direct_krylov.jl")
 include("adaptive_krylov_reduced.jl")
 include("adaptive_krylov.jl")

@@ -1,8 +1,7 @@
 # TDVP-only controlled bond expansion strategies.
 #
 # PredictorCBE follows the projected two-site energy-variation construction in
-# pyTTN (Apache-2.0, arXiv:2503.15460). PredictorLegacyCBE preserves Graft's
-# former finite-step predictor. NaiveCBE uses the direct double complement and
+# pyTTN (Apache-2.0, arXiv:2503.15460). NaiveCBE uses the direct double complement and
 # an explicit-RNG randomized SVD, following the algorithmic lineage of
 # FiniteMPS (MIT). LGVDCBE provides the strict chain-only update ordering and
 # alternating integrator from Li--Gleis--von Delft (arXiv:2208.10972,
@@ -68,7 +67,7 @@ end
 """
     CBESelectionInfo
 
-Diagnostics for Predictor, legacy, and naive selectors. Predictor reports
+Diagnostics for Predictor and naive selectors. Predictor reports
 `solver=:krylov_svd` only for a converged dense TensorMap solve. Nontrivial
 symmetry sectors use the honest `:exact_svd_sector_fallback`; no cross-sector
 ordering of independently seeded Ritz problems is guessed. On a matrix-free
@@ -148,29 +147,6 @@ function PredictorCBE(; max_add::Integer=32, spawn_threshold::Real=1e-10,
 end
 
 """
-    PredictorLegacyCBE(; max_add=32, enr_rtol=1e-10, enr_atol=1e-12)
-
-Regression-only finite-step Graft predictor. It evolves a throwaway two-site
-tensor with `exp(dz*h2)`, projects the resulting one-sided basis, and retains
-the historical final truncating SVD. It is not the projected-variance method.
-"""
-struct PredictorLegacyCBE <: AbstractCBE
-    max_add::Int
-    enr_rtol::Float64
-    enr_atol::Float64
-end
-function PredictorLegacyCBE(; max_add::Integer=32, enr_rtol::Real=1e-10,
-                            enr_atol::Real=1e-12)
-    max_add >= 0 || throw(ArgumentError(
-        "PredictorLegacyCBE max_add must be nonnegative"))
-    enr_rtol >= 0 || throw(ArgumentError(
-        "PredictorLegacyCBE enr_rtol must be nonnegative"))
-    enr_atol >= 0 || throw(ArgumentError(
-        "PredictorLegacyCBE enr_atol must be nonnegative"))
-    return PredictorLegacyCBE(Int(max_add), Float64(enr_rtol), Float64(enr_atol))
-end
-
-"""
     NaiveCBE(; rng, max_add=32, rsvd=true, ...)
 
 FiniteMPS-style direct double-complement selection. Randomized SVD is Graft's
@@ -235,7 +211,9 @@ end
 
 One-site projector-splitting TDVP whose bond-expansion mathematics is selected
 by the concrete `cbe::AbstractCBE` strategy. CBE strategies are consumed only
-through this evolver.
+through this evolver. Predictor and naive CBE grow a below-cap bond at
+the link split. At the cap, they instead select partner directions before
+the site update and trim the enlarged link immediately afterwards.
 """
 Base.@kwdef mutable struct TDVP1_CBE{C<:AbstractCBE} <: Evolver
     cbe::C = PredictorCBE()
@@ -320,6 +298,7 @@ struct CBEProjectedFactors{F,Q,NA,NP,L,H,C<:EnvCache,D}
     channel_memory_cap_bytes::Union{Nothing,Float64}
     distributed::D
     core_norm::Float64
+    select_partner::Bool
 end
 
 """
@@ -330,7 +309,7 @@ materialized. The active endpoint must be the TTNS orthogonality center, which
 also makes `norm(frames.active) == norm(Θ)` for threshold diagnostics.
 """
 function _cbe_projected_factors(ev::TDVP1_CBE, ψ::TTNS, H::TTNO,
-                                u::Int, v::Int)
+                                u::Int, v::Int; select_partner::Bool=false)
     center(ψ) == u || throw(ArgumentError(
         "factorized CBE selection requires the active endpoint to be the orthogonality center"))
     frames = _cbe_edge_frames(ψ, u, v)
@@ -347,7 +326,7 @@ function _cbe_projected_factors(ev::TDVP1_CBE, ψ::TTNS, H::TTNO,
         ev.channel_memory_cap_bytes === nothing ? nothing :
             Float64(ev.channel_memory_cap_bytes),
         ev.distributed,
-        Float64(norm(frames.active)))
+        Float64(norm(frames.active)), select_partner)
 end
 
 """Materialize `M = Na' * Zs * injection` for exact/reference selectors."""
@@ -431,21 +410,35 @@ end
 
 function _cbe_projected_apply(factors::CBEProjectedFactors,
                               x::AbstractTensorMap)
+    # Before a site update the partner, not the center, must be enlarged.
+    # Select the left range of transpose(M), not M': the partner basis is
+    # a ket. Push the probe through the bra projection without forming M.
+    if factors.select_partner
+        source = factors.Na * transpose(x')
+        return transpose(_cbe_biprojected(factors, source, factors.Np))
+    end
     return _cbe_biprojected(factors, factors.Na, factors.Np * x)
 end
 function _cbe_projected_adjoint_apply(factors::CBEProjectedFactors,
                                       x::AbstractTensorMap)
+    factors.select_partner && return _cbe_projected_small(factors, x)'
     return _cbe_biprojected(factors, factors.Na * x, factors.Np)
 end
 function _cbe_projected_materialize(factors::CBEProjectedFactors)
-    return _cbe_biprojected(factors, factors.Na, factors.Np)
+    M = _cbe_biprojected(factors, factors.Na, factors.Np)
+    return factors.select_partner ? transpose(M) : M
 end
 function _cbe_projected_small(factors::CBEProjectedFactors,
                               sketch::AbstractTensorMap)
+    if factors.select_partner
+        return transpose(_cbe_biprojected(factors, factors.Na, factors.Np * sketch))
+    end
     return _cbe_biprojected(factors, factors.Na * sketch, factors.Np)
 end
-_cbe_projected_domain(factors::CBEProjectedFactors) = domain(factors.Np)
-_cbe_projected_codomain(factors::CBEProjectedFactors) = domain(factors.Na)
+_cbe_projected_domain(factors::CBEProjectedFactors) =
+    factors.select_partner ? dual(domain(factors.Na)) : domain(factors.Np)
+_cbe_projected_codomain(factors::CBEProjectedFactors) =
+    domain(factors.select_partner ? factors.Np : factors.Na)
 _cbe_projected_eltype(factors::CBEProjectedFactors) =
     scalartype(factors.factor_frame.source_action)
 _cbe_projected_core_norm(factors::CBEProjectedFactors) = factors.core_norm
@@ -748,6 +741,19 @@ function _lgvd_preflight(ev::TDVP1_CBE{LGVDCBE}, ψ::TTNS, H::TTNO)
     return _lgvd_chain_path(topology(ψ))
 end
 
+function _saturated_complement(ev::TDVP1_CBE{<:Union{PredictorCBE,NaiveCBE}},
+                                ψ::TTNS, H::TTNO, u::Int, v::Int, dz::Number)
+    strategy = ev.cbe
+    factors = _cbe_projected_factors(ev, ψ, H, u, v; select_partner=true)
+    directions, info = if strategy isa PredictorCBE
+        _cbe_factorized_predictor_directions(strategy, factors, dz, strategy.max_add)
+    else
+        _cbe_naive_directions(strategy, factors, strategy.max_add)
+    end
+    ev.last_cbe_info = info
+    return directions === nothing ? nothing : factors.Np * directions
+end
+
 function _cbe_projected_split(strategy::PredictorCBE, ev::TDVP1_CBE,
                               ψ::TTNS, H::TTNO, u::Int, v::Int, dz::Number)
     factors = _cbe_projected_factors(ev, ψ, H, u, v)
@@ -812,90 +818,6 @@ function _split_link_down(strategy::Union{PredictorCBE,NaiveCBE},
     return transpose(R)
 end
 
-# Historical finite-step predictor and truncating splice, retained byte-for-
-# byte in numerical order except that policy now lives in PredictorLegacyCBE.
-function _cbe_legacy_predictor(strategy::PredictorLegacyCBE,
-                               ev::TDVP1_CBE, ψ::TTNS, H::TTNO,
-                               u::Int, v::Int, dz::Number)
-    t = ψ.topo
-    n, m = _cbe_orient_edge(t, u, v)
-    Θ = two_site_tensor(ψ, n, m)
-    h2 = eff_h2(ev.cache::EnvCache, ψ, H, n, m;
-                threaded_channels=ev.threaded_channels,
-                channel_slices=ev.channel_slices,
-                channel_minbatch=ev.channel_minbatch,
-                channel_min_flops=ev.channel_min_flops,
-                channel_memory_cap_bytes=ev.channel_memory_cap_bytes,
-                distributed=ev.distributed)
-    Θ, _ = _effective_exponentiate(
-        ev.distributed, h2, dz, Θ; ishermitian=ishermitian(H),
-        krylovdim=ev.krylovdim, tol=ev.tol, eager=ev.eager)
-    pn = numout(ψ.tensors[n])
-    NΘ = numind(Θ)
-    Θs = permute(Θ, (ntuple(identity, pn),
-                     ntuple(j -> pn + j, NΘ - pn)))
-    U, _, Vh = split_svd(Θs, ev.trunc)
-    if u == n
-        return U
-    end
-    k = childslot(t, m, n)
-    Km = numind(ψ.tensors[m]) - 1
-    p1 = ntuple(j -> j == k ? 1 : 1 + (j < k ? j : j - 1), Km)
-    return permute(Vh, (p1, (numind(Vh),)))
-end
-
-function _cbe_legacy_enrich_split(strategy::PredictorLegacyCBE,
-                                  ev::TDVP1_CBE,
-                                  tA::AbstractTensorMap,
-                                  tP::AbstractTensorMap)
-    expanded = tA
-    room = min(strategy.max_add, ev.trunc.maxdim - dim(domain(tA)))
-    if room > 0 && dim(codomain(tA)) > dim(domain(tA))
-        N = left_null(tA)
-        if dim(domain(N)) > 0
-            M = N' * tP
-            Um, _, _ = svd_trunc(M; trunc=truncrank(room) &
-                trunctol(; atol=strategy.enr_atol, rtol=strategy.enr_rtol))
-            if dim(domain(Um)) > 0
-                E = N * Um
-                if isdual(domain(tA)[1]) != isdual(domain(E)[1])
-                    E = flip(E, numind(E))
-                end
-                expanded = catdomain(tA, E)
-            end
-        end
-    end
-    U, _, _ = split_svd(expanded, ev.trunc)
-    R = U' * tA
-    ev.last_cbe_info = CBESelectionInfo(
-        :predictor_legacy, :finite_step_svd, dim(codomain(expanded)),
-        max(0, dim(domain(U)) - dim(domain(tA))),
-        max(0, dim(domain(U)) - dim(domain(tA))), 0.0, Float64(norm(tA)),
-        strategy.enr_atol, 0.0, false)
-    return U, R
-end
-
-function _split_link_up(strategy::PredictorLegacyCBE, ev::TDVP1_CBE,
-                        ψ::TTNS, H::TTNO, u::Int, v::Int, dz::Number)
-    A = ψ.tensors[u]
-    P = _cbe_legacy_predictor(strategy, ev, ψ, H, u, v, dz)
-    U, R = _cbe_legacy_enrich_split(strategy, ev, A, P)
-    ψ.tensors[u] = U
-    return R
-end
-function _split_link_down(strategy::PredictorLegacyCBE, ev::TDVP1_CBE,
-                          ψ::TTNS, H::TTNO, u::Int, v::Int, dz::Number)
-    k = childslot(ψ.topo, u, v)
-    A = ψ.tensors[u]
-    P = _cbe_legacy_predictor(strategy, ev, ψ, H, u, v, dz)
-    N, No = numind(A), numout(A)
-    frame = (Backend._others(N, k), (k,))
-    U, R = _cbe_legacy_enrich_split(
-        strategy, ev, permute(A, frame), permute(P, frame))
-    ψ.tensors[u] = permute(U, Backend._restore_perm(N, No, k))
-    return transpose(R)
-end
-
 function _lgvd_next_frame(ψ::TTNS, current::Int, next::Int)
     t = topology(ψ)
     if t.parent[next] == current
@@ -943,9 +865,6 @@ function _lgvd_zero_pad!(ev::TDVP1_CBE{LGVDCBE}, ψ::TTNS,
         "LGVD selection rank does not match its complement"))
     codomain(E) == codomain(frame.tensor) || throw(ArgumentError(
         "LGVD complement is not in the next-site edge frame"))
-    if isdual(domain(frame.tensor)[1]) != isdual(domain(E)[1])
-        E = flip(E, numind(E))
-    end
     orthogonality = Float64(norm(frame.tensor' * E))
     isometry_defect = Float64(norm(E' * E - id(domain(E))))
     scale = max(Float64(norm(frame.tensor)), Float64(norm(E)), 1.0)
@@ -955,6 +874,21 @@ function _lgvd_zero_pad!(ev::TDVP1_CBE{LGVDCBE}, ψ::TTNS,
     isometry_defect <= tolerance || throw(ArgumentError(
         "LGVD selected directions are not isometric"))
 
+    expanded_rank = _pad_partner!(cache, ψ, current, next, frame, E)
+    after = two_site_tensor(ψ, n, m)
+    embedding_error = Float64(norm(after - before))
+    state_preserving = embedding_error <=
+        1_000 * eps(Float64) * max(Float64(norm(before)), 1.0)
+    return (; rank_before, expanded_rank, embedding_error, state_preserving)
+end
+
+# Add columns only on the partner, with zero initial amplitude on the center.
+function _pad_partner!(cache::EnvCache, ψ::TTNS, current::Int, next::Int,
+                       frame, E::AbstractTensorMap)
+    t = topology(ψ)
+    if isdual(domain(frame.tensor)[1]) != isdual(domain(E)[1])
+        E = flip(E, numind(E))
+    end
     expanded = catdomain(frame.tensor, E)
     injection = expanded' * frame.tensor
     next_tensor = _lgvd_restore_next_frame(frame, expanded)
@@ -968,16 +902,11 @@ function _lgvd_zero_pad!(ev::TDVP1_CBE{LGVDCBE}, ψ::TTNS,
     # Both tensors are built and space-checked before either state write.
     update_tensor!(ψ, next, next_tensor; caches=(cache,), gauge=false)
     update_tensor!(ψ, current, current_tensor; caches=(cache,))
-    after = two_site_tensor(ψ, n, m)
-    embedding_error = Float64(norm(after - before))
-    state_preserving = embedding_error <=
-        1_000 * eps(Float64) * max(Float64(norm(before)), 1.0)
-    return (; rank_before, expanded_rank=_cbe_rank(expanded),
-            embedding_error, state_preserving)
+    return _cbe_rank(expanded)
 end
 
-function _lgvd_site_forward!(ev::TDVP1_CBE{LGVDCBE}, ψ::TTNS, H::TTNO,
-                             site::Int, dz::Number; hermitian::Bool)
+function _tdvp1_site_forward!(ev, ψ::TTNS, H::TTNO,
+                              site::Int, dz::Number; hermitian::Bool)
     cache = ev.cache::EnvCache
     h1 = eff_h1(cache, ψ, H, site;
                 threaded_channels=ev.threaded_channels,
@@ -1002,22 +931,20 @@ function _lgvd_trim_scheme(ev::TDVP1_CBE{LGVDCBE})
         discarded_weight=ev.trunc.discarded_weight)
 end
 
-function _lgvd_trim_toward!(ev::TDVP1_CBE{LGVDCBE}, ψ::TTNS,
-                            current::Int, next::Int)
-    cache = ev.cache::EnvCache
+function _trim_toward!(cache::EnvCache, ψ::TTNS, current::Int, next::Int,
+                       scheme::TruncationScheme)
     t = topology(ψ)
     A = ψ.tensors[current]
     input_norm = Float64(norm(A))
     if t.parent[current] == next
-        Q, S, Vh, discarded = split_svd_with_error(
-            A, _lgvd_trim_scheme(ev))
+        Q, S, Vh, discarded = split_svd_with_error(A, scheme)
         link = S * Vh
     elseif t.parent[next] == current
         Q, C, discarded = svd_factor_leg_with_error(
-            A, childslot(t, current, next), _lgvd_trim_scheme(ev))
+            A, childslot(t, current, next), scheme)
         link = transpose(C)
     else
-        throw(ArgumentError("strict LGVDCBE trim endpoints must be adjacent"))
+        throw(ArgumentError("TDVP trim endpoints must be adjacent"))
     end
     update_tensor!(ψ, current, Q; caches=(cache,))
     discarded_norm = Float64(discarded)
@@ -1029,10 +956,9 @@ function _lgvd_trim_toward!(ev::TDVP1_CBE{LGVDCBE}, ψ::TTNS,
     return (; link, discarded_norm, discarded_weight, final_rank)
 end
 
-function _lgvd_backward_link_move!(ev::TDVP1_CBE{LGVDCBE}, ψ::TTNS,
-                                   H::TTNO, current::Int, next::Int,
-                                   dz::Number, link::AbstractTensorMap;
-                                   hermitian::Bool)
+function _tdvp1_backward_link_move!(ev, ψ::TTNS, H::TTNO,
+                                    current::Int, next::Int, dz::Number,
+                                    link::AbstractTensorMap; hermitian::Bool)
     cache = ev.cache::EnvCache
     t = topology(ψ)
     n, m = _cbe_orient_edge(t, current, next)
@@ -1061,9 +987,9 @@ function _lgvd_update_edge!(ev::TDVP1_CBE{LGVDCBE}, ψ::TTNS, H::TTNO,
     selection isa LGVDSelection || throw(ArgumentError(
         "LGVD selector must return LGVDSelection"))
     padding = _lgvd_zero_pad!(ev, ψ, current, next, selection)
-    _lgvd_site_forward!(ev, ψ, H, current, dz; hermitian)
-    trim = _lgvd_trim_toward!(ev, ψ, current, next)
-    _lgvd_backward_link_move!(
+    _tdvp1_site_forward!(ev, ψ, H, current, dz; hermitian)
+    trim = _trim_toward!(ev.cache, ψ, current, next, _lgvd_trim_scheme(ev))
+    _tdvp1_backward_link_move!(
         ev, ψ, H, current, next, dz, trim.link; hermitian)
     return LGVDEdgeInfo(
         current, next, direction, padding.rank_before,
@@ -1088,7 +1014,7 @@ function _lgvd_sweep!(ev::TDVP1_CBE{LGVDCBE}, ψ::TTNS, H::TTNO,
             ev, ψ, H, sweep_path[i], sweep_path[i + 1], dz,
             direction, selector; hermitian))
     end
-    _lgvd_site_forward!(ev, ψ, H, last(sweep_path), dz; hermitian)
+    _tdvp1_site_forward!(ev, ψ, H, last(sweep_path), dz; hermitian)
     return ψ
 end
 

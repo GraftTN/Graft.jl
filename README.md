@@ -39,12 +39,15 @@ evolve!(ev, ψ, O, -0.05im, 100)                  # real-time evolution, bond-ad
 ```
 
 `TDVP1_CBE` accepts TDVP-only strategies: the projected-variance
-`PredictorCBE()` default, `PredictorLegacyCBE()` for the former finite-step
-predictor, `NaiveCBE(rng=...)` for explicit-RNG randomized selection, and the
+`PredictorCBE()` default, `NaiveCBE(rng=...)` for explicit-RNG randomized selection, and the
 strict chain-only `LGVDCBE()` implementation with factorized C2/C3 selection.
 `TDVP1_GSE(ancillary_shift=..., zip_maxdim=..., memory_cap_bytes=...)` is the
 global Yang--White ancillary-Krylov bootstrap; it compresses each shifted
-auxiliary in one tree zip under those work budgets. `TDVP1_LSE` retains the local effective-two-site expansion schedule.
+auxiliary in one tree zip under those work budgets. `TDVP1_LSE` uses local
+two-site predictors. At a saturated bond, LSE, PredictorCBE and NaiveCBE
+can temporarily add up to `max_add` partner directions, evolve the site,
+and SVD-trim the same bond to `trunc.maxdim`. This lets new sectors compete
+with existing ones. It does not change the shared `expand!` or DMRG policy.
 
 ## Tests
 

@@ -21,7 +21,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
 STAGE = HERE / "run_stage.jl"
 
-SCHEDULES = ["strict_gk", "fixed_gk", "adaptive_gk", "adaptive_gk_throughout",
+SCHEDULES = ["strict_gk", "adaptive_gk", "adaptive_gk_throughout",
              "gse_tdvp1", "gse_tdvp1_throughout", "tdvp2"]
 ORDER3_EXTRA = "gse_tdvp1_order3_extra"    # tree only, labelled extra, not gated
 RUNGS = 4

@@ -57,9 +57,7 @@ struct ZipOperator{S<:ElementarySpace,T<:Number}
             end
             dropped_channels += dim(domain(A)) - dim(domain(Q))
             work.tensors[n] = _restore_compression_unfold(Q, original)
-            # Preserve the raw sandwich when QR turns a dual TTNO edge
-            # primal. The bend belongs on the detached link exactly once.
-            _absorb_compression_factor!(work, n, pivotal_link(link))
+            _absorb_compression_factor!(work, n, link)
         end
         storage = Int(sum(_zip_bytes, work.tensors))
         dropped_norm, comparison_peak = _zip_operator_difference(H, work, storage, memory_cap_bytes)

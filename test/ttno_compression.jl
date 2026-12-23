@@ -67,19 +67,6 @@ function _redundant_fz2_ttno()
     return ttno_from_opsum(H, topo, phys; hermitian=true)
 end
 
-function _dual_virtual_fz2_ttno()
-    O = _redundant_fz2_ttno()
-    t = topology(O)
-    child = only(t.children[t.root])
-    parent = t.parent[child]
-    slot = Graft.Trees.childslot(t, parent, child)
-    O.tensors[parent] = flip(O.tensors[parent], slot)
-    O.tensors[child] = flip(O.tensors[child], numind(O.tensors[child]))
-    @assert check_arrows(O)
-    @assert isdual(virtualspace(O, child))
-    return O
-end
-
 "Hand-built 2-site dense TTNO with three channels: [X, 0.5X, Z]."
 function _proportional_channel_ttno()
     topo = mps_topology(2)          # root :site2, child :site1
@@ -102,33 +89,6 @@ end
 
 function _copy_ttno(O::TTNO)
     return TTNO(topology(O), copy.(O.tensors); ishermitian=O.ishermitian)
-end
-
-function _fz2_product_basis(topo, phys)
-    labels = [(FermionParity(left), FermionParity(right))
-              for left in 0:1 for right in 0:1]
-    return [(label, product_ttns(
-                ComplexF64, topo, phys,
-                Dict(:site1 => label[1], :site2 => label[2]),
-            )) for label in labels]
-end
-
-function _fz2_action_matrix(O::TTNO, basis)
-    D = length(basis)
-    values = zeros(ComplexF64, D, D)
-    root = topology(O).root
-    plan_cache = EnvCache(topology(O))
-    for (column, (_, input_state)) in enumerate(basis)
-        output = apply(O, input_state; optimize=false)
-        output_root = domain(output.tensors[root])[1]
-        for (row, (_, output_state)) in enumerate(basis)
-            domain(output_state.tensors[root])[1] == output_root || continue
-            values[row, column] = inner(
-                output_state, output; plan_cache, optimize=false,
-            )
-        end
-    end
-    return values
 end
 
 "Assert the CP1 global phase ordering from the report's stage trace."
@@ -358,38 +318,48 @@ end
     OB_ref = ttno_from_opsum(H([:site1, :site2, :site3]), topoB, phys)
     @test norm(to_dense(OB) - to_dense(OB_ref)) < 1e-10
 
-    # Dual virtual edge: every stage preserves the operator action.
-    Odual = _dual_virtual_fz2_ttno()
-    dual_topology = topology(Odual)
-    dual_phys = Dict(:site1 => fermion_ops_z2().P, :site2 => fermion_ops_z2().P)
-    dual_basis = _fz2_product_basis(dual_topology, dual_phys)
-    reference_dual_action = _fz2_action_matrix(Odual, dual_basis)
+    # One hop c†₁c₂, split into two identical odd channels to exercise Stage 1.
+    # Site 2 is first in the dense basis: its singly occupied state is column 2.
+    f = fermion_ops_z2(; elt=Float64)
+    dual_topology = mps_topology(2)
+    dual_phys = Dict(:site1 => f.P, :site2 => f.P)
+    hop = OpSum() + Term(0.75, SiteOp(:site1, :cd_first, f.Cd), SiteOp(:site2, :c_first, f.C)) +
+        Term(0.25, SiteOp(:site1, :cd_second, f.Cd), SiteOp(:site2, :c_second, f.C))
+    Odual = ttno_from_opsum(hop, dual_topology, dual_phys; elt=Float64)
+    reference = zeros(4, 4)
+    reference[3, 2] = 1.0
+    @test to_dense(Odual) ≈ reference atol=1e-12 rtol=0.0
 
-    if GRAFT_EXTENDED_TESTS
-        dual_child = only(dual_topology.children[dual_topology.root])
-        norel = TTNOExactChannelRelation{FermionParity}[]
+    parent = dual_topology.root
+    dual_child = only(dual_topology.children[parent])
+    slot = Graft.Trees.childslot(dual_topology, parent, dual_child)
+    Odual.tensors[parent] = flip(Odual[parent], slot)
+    Odual.tensors[dual_child] = flip(Odual[dual_child], numind(Odual[dual_child]))
+    @test check_arrows(Odual) && isdual(virtualspace(Odual, dual_child))
+    ket = product_ttns(Float64, dual_topology, dual_phys,
+        Dict(:site1 => FermionParity(0), :site2 => FermionParity(1)))
+    @test to_dense(Odual) ≈ reference atol=1e-12 rtol=0.0
+    @test categorical_coordinates(apply(Odual, ket)) ≈ reference[:, 2] atol=1e-12 rtol=0.0
 
-        Odual_stage1 = _copy_ttno(Odual)
-        Graft.Networks._stage1_exact_deparallelize_edge!(Odual_stage1, dual_child, norel)
-        @test _fz2_action_matrix(Odual_stage1, dual_basis) ≈ reference_dual_action atol=1e-12
+    Odual_stage1 = _copy_ttno(Odual)
+    norel = TTNOExactChannelRelation{FermionParity}[]
+    witnesses, _ = Graft.Networks._stage1_exact_deparallelize_edge!(Odual_stage1, dual_child, norel)
+    @test !isempty(witnesses) && !isdual(virtualspace(Odual_stage1, dual_child))
+    @test to_dense(Odual_stage1) ≈ reference atol=1e-12 rtol=0.0
 
-        Odual_qr = _copy_ttno(Odual)
-        Graft.Networks._stage1_exact_deparallelize_edge!(Odual_qr, dual_child, norel)
-        Graft.Networks._qr_canonicalize_edge!(Odual_qr, dual_child)
-        @test _fz2_action_matrix(Odual_qr, dual_basis) ≈ reference_dual_action atol=1e-12
-
-        Odual_svd = _copy_ttno(Odual)
-        Graft.Networks._stage1_exact_deparallelize_edge!(Odual_svd, dual_child, norel)
-        Graft.Networks._qr_canonicalize_edge!(Odual_svd, dual_child)
-        Graft.Networks._stage3_split_edge!(
-            Odual_svd, dual_topology.root, dual_child,
-            Graft.Networks._numerical_zero_scheme(1e-12))
-        @test _fz2_action_matrix(Odual_svd, dual_basis) ≈ reference_dual_action atol=1e-12
-    end
+    Odual_qr = _copy_ttno(Odual)
+    Graft.Networks._qr_canonicalize_edge!(Odual_qr, dual_child)
+    @test !isdual(virtualspace(Odual_qr, dual_child))
+    @test to_dense(Odual_qr) ≈ reference atol=1e-12 rtol=0.0
+    Graft.Networks._stage3_split_edge!(Odual_qr, parent, dual_child,
+        Graft.Networks._numerical_zero_scheme(1e-12))
+    @test isdual(virtualspace(Odual_qr, dual_child))
+    @test to_dense(Odual_qr) ≈ reference atol=1e-12 rtol=0.0
 
     report_dual = compress!(Odual; compression_atol=1e-12)
     @test check_arrows(Odual)
-    @test _fz2_action_matrix(Odual, dual_basis) ≈ reference_dual_action atol=1e-12
+    @test to_dense(Odual) ≈ reference atol=1e-12 rtol=0.0
+    @test categorical_coordinates(apply(Odual, ket)) ≈ reference[:, 2] atol=1e-12 rtol=0.0
     @test all(s -> s.sector isa FermionParity, only(report_dual.edges).sectors)
 
     # Repeated runs are deterministic stage for stage.

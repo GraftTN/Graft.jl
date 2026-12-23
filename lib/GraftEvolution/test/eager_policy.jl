@@ -1,4 +1,4 @@
-using GraftEvolution: GlobalKrylov, TDVP1, TDVP2, TDVP1_CBE, TDVP1_GSE,
+using GraftEvolution: TDVP1, TDVP2, TDVP1_CBE, TDVP1_GSE,
     TDVP1_LSE, step!
 using GraftFoundation: TruncationScheme, mps_topology, ℂ
 using GraftSymbolic: OpSum, SiteOp, Term, spin_ops
@@ -19,15 +19,6 @@ function GraftEvolution.Evolution.evolution_exponentiate_backend(
         map, time, x; kwargs...)
 end
 
-function GraftEvolution.Evolution.evolution_exponentiate_backend(
-        map::GraftEvolution.Evolution._GKOperator,
-        time, x; kwargs...)
-    push!(_EAGER_BACKEND_CALLS,
-          (; kind=:global, time, eager=get(kwargs, :eager, missing)))
-    return GraftEvolution.Evolution.KrylovKit.exponentiate(
-        map, time, x; kwargs...)
-end
-
 @testset "Krylov eager policy defaults" begin
     @test TDVP1().eager
     @test TDVP2().eager
@@ -35,7 +26,6 @@ end
     @test TDVP1_GSE(ancillary_shift=0.1, zip_maxdim=100,
                     memory_cap_bytes=2^20).eager
     @test TDVP1_LSE().eager
-    @test GlobalKrylov().eager
     @test TDVP2().fuse_turning
 
     @test !TDVP1(eager=false).eager
@@ -44,7 +34,6 @@ end
     @test !TDVP1_GSE(ancillary_shift=0.1, zip_maxdim=100,
                      memory_cap_bytes=2^20, eager=false).eager
     @test !TDVP1_LSE(eager=false).eager
-    @test !GlobalKrylov(eager=false).eager
     @test !TDVP2(fuse_turning=false).fuse_turning
 end
 
@@ -275,30 +264,4 @@ end
     @test count(call -> call.time == 0.01im,
                 _EAGER_BACKEND_CALLS) == 4
     @test all(call -> call.time != -0.02im, _EAGER_BACKEND_CALLS)
-end
-
-@testset "GlobalKrylov forwards eager without changing the result" begin
-    initial, operator, _ = _gse_fixture()
-    eager_state = copy(initial)
-    full_state = copy(initial)
-    settings = (;
-        krylovdim=8,
-        maxiter=4,
-        fit_nsweeps=4,
-        fit_tol=1e-11,
-        tol=1e-10,
-        fit_verbose=false,
-    )
-
-    empty!(_EAGER_BACKEND_CALLS)
-    step!(GlobalKrylov(; settings...), eager_state, operator, -0.01im)
-    @test _EAGER_BACKEND_CALLS ==
-          [(; kind=:global, time=-0.01im, eager=true)]
-
-    empty!(_EAGER_BACKEND_CALLS)
-    step!(GlobalKrylov(; settings..., eager=false),
-          full_state, operator, -0.01im)
-    @test _EAGER_BACKEND_CALLS ==
-          [(; kind=:global, time=-0.01im, eager=false)]
-    @test norm(to_dense(eager_state) - to_dense(full_state)) < 1e-10
 end

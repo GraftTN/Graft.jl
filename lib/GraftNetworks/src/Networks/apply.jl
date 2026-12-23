@@ -208,24 +208,17 @@ end
 """
     _bent_edge_fusion(F) -> F′
 
-`fuse` always hands back a primal edge, so a state bond stored dual bends
-across the edge isomorphism and carries the ribbon pivotal twist of whatever
-sector it holds — the same seam convention as [`pivotal_link`](@ref) for QR
-link factors. Three details are load-bearing:
-
-  * the bend belongs to exactly one end of the edge, the child end that turns
-    the stored parent leg into the new fused parent leg; twisting the shared
-    map would cancel against its own adjoint and change nothing;
-  * it applies to the *state* sub-wire only. A dual TTNO virtual bond is
-    already carried by the operator's own link convention (`pivotal_link` in
-    the compression pipeline), and twisting it here would make the measured
-    action depend on whether the TTNO had been compressed;
-  * without it, `apply` silently flips every odd-parity block reached through
-    a dual state bond — the gauge a two-site split or a downward
-    `move_center!` leaves behind.
+`fuse` produces a primal edge, so each dual input wire (state or operator)
+needs its own pivotal twist. Apply these twists only at the child end,
+where the adjoint fusion connects to the stored parent legs. Twisting both
+ends would cancel the correction.
 """
-_bent_edge_fusion(F::AbstractTensorMap) =
-    isdual(domain(F)[1]) ? twist(F, 2) : F
+function _bent_edge_fusion(F::AbstractTensorMap)
+    Vψ, VO = domain(F)
+    state_legs = isdual(Vψ) ? (2,) : ()
+    operator_legs = isdual(VO) ? (3,) : ()
+    return twist(F, (state_legs..., operator_legs...))
+end
 
 function _canonicalize_apply!(ψ::TTNS, target::Int)
     t = ψ.topo

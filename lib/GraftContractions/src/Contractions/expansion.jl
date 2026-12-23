@@ -111,8 +111,10 @@ function expand!(ψ::TTNS, H::TTNO, edge; scheme::Symbol=:exact,
                     channel_min_flops,
                     channel_memory_cap_bytes, distributed)
         PΘ = mixing * h2(Θ)
-        P = _child_predictor_basis(
-            ψ, PΘ, n, cap; scheme, rng,
+        pn = numout(ψ.tensors[n])
+        Ps = permute(PΘ, (ntuple(identity, pn), ntuple(j -> pn + j, numind(PΘ) - pn)))
+        P = _predictor_basis(
+            Ps, cap; scheme, rng,
             rsvd_oversample, rsvd_poweriter,
             rsvd_threaded, rsvd_minbatch,
             rsvd_memory_cap_bytes,
@@ -237,19 +239,14 @@ function _orient_edge(t::TreeTopology, a::Int, b::Int)
     end
 end
 
-function _child_predictor_basis(ψ::TTNS, PΘ::AbstractTensorMap, n::Int, maxdim::Int;
-                                scheme::Symbol=:exact,
-                                rng::Union{Nothing,AbstractRNG}=nothing,
-                                rsvd_oversample::Int=8,
-                                rsvd_poweriter::Int=0,
-                                rsvd_threaded::Bool=Base.Threads.nthreads() > 1,
-                                rsvd_minbatch::Integer=max(2, Base.Threads.nthreads()),
-                                rsvd_memory_cap_bytes::Union{Nothing,Integer}=nothing,
-                                rsvd_task_workspace_bytes::Union{Nothing,Integer}=nothing,
-                                rsvd_fanout_diagnostics::Union{Nothing,Base.RefValue}=nothing)
-    pn = numout(ψ.tensors[n])
-    NP = numind(PΘ)
-    Ps = permute(PΘ, (ntuple(identity, pn), ntuple(j -> pn + j, NP - pn)))
+function _predictor_basis(Ps::AbstractTensorMap, maxdim::Int;
+                          scheme::Symbol, rng::Union{Nothing,AbstractRNG},
+                          rsvd_oversample::Int, rsvd_poweriter::Int,
+                          rsvd_threaded::Bool, rsvd_minbatch::Integer,
+                          rsvd_memory_cap_bytes::Union{Nothing,Integer},
+                          rsvd_task_workspace_bytes::Union{Nothing,Integer},
+                          rsvd_fanout_diagnostics::Union{Nothing,Base.RefValue},
+                          distributed::Union{Nothing,AbstractDistributedContext}=nothing)
     if scheme === :rsvd
         return _rsvd_predictor_basis(Ps, maxdim; rng, rsvd_oversample,
                                      rsvd_poweriter, threaded=rsvd_threaded,
@@ -257,7 +254,8 @@ function _child_predictor_basis(ψ::TTNS, PΘ::AbstractTensorMap, n::Int, maxdim
                                      memory_cap_bytes=rsvd_memory_cap_bytes,
                                      task_workspace_memory_bytes=
                                          rsvd_task_workspace_bytes,
-                                     fanout_diagnostics=rsvd_fanout_diagnostics)
+                                     fanout_diagnostics=rsvd_fanout_diagnostics,
+                                     distributed)
     elseif scheme === :directqr
         return _directqr_predictor_basis(Ps)
     elseif scheme === :rangefinder
@@ -266,7 +264,7 @@ function _child_predictor_basis(ψ::TTNS, PΘ::AbstractTensorMap, n::Int, maxdim
             threaded=rsvd_threaded, minbatch=rsvd_minbatch,
             memory_cap_bytes=rsvd_memory_cap_bytes,
             task_workspace_memory_bytes=rsvd_task_workspace_bytes,
-            fanout_diagnostics=rsvd_fanout_diagnostics)
+            fanout_diagnostics=rsvd_fanout_diagnostics, distributed)
     end
     U, _, _ = split_svd(Ps, TruncationScheme(; maxdim))
     return U
@@ -333,7 +331,8 @@ function _rangefinder_predictor_basis(Ps::AbstractTensorMap, maxdim::Int;
                                       minbatch::Integer=max(2, Base.Threads.nthreads()),
                                       memory_cap_bytes::Union{Nothing,Integer}=nothing,
                                       task_workspace_memory_bytes::Union{Nothing,Integer}=nothing,
-                                      fanout_diagnostics::Union{Nothing,Base.RefValue}=nothing)
+                                      fanout_diagnostics::Union{Nothing,Base.RefValue}=nothing,
+                                      distributed::Union{Nothing,AbstractDistributedContext}=nothing)
     return rangefinder(x -> Ps * x, x -> Ps' * x, domain(Ps);
                        maxrank=maxdim,
                        oversample=rsvd_oversample,
@@ -342,7 +341,7 @@ function _rangefinder_predictor_basis(Ps::AbstractTensorMap, maxdim::Int;
                        probe_eltype=scalartype(Ps),
                        threaded, minbatch, memory_cap_bytes,
                        task_workspace_memory_bytes,
-                       fanout_diagnostics)
+                       fanout_diagnostics, distributed)
 end
 
 function _rsvd_predictor_basis(Ps::AbstractTensorMap, maxdim::Int;
@@ -353,7 +352,8 @@ function _rsvd_predictor_basis(Ps::AbstractTensorMap, maxdim::Int;
                                minbatch::Integer=max(2, Base.Threads.nthreads()),
                                memory_cap_bytes::Union{Nothing,Integer}=nothing,
                                task_workspace_memory_bytes::Union{Nothing,Integer}=nothing,
-                               fanout_diagnostics::Union{Nothing,Base.RefValue}=nothing)
+                               fanout_diagnostics::Union{Nothing,Base.RefValue}=nothing,
+                               distributed::Union{Nothing,AbstractDistributedContext}=nothing)
     Vrest = fuse(domain(Ps))
     budget = min(dim(Vrest), maxdim + rsvd_oversample)
     K = _rsvd_probe_space(Vrest, budget)
@@ -361,6 +361,7 @@ function _rsvd_predictor_basis(Ps::AbstractTensorMap, maxdim::Int;
                            threaded, minbatch, memory_cap_bytes,
                            task_workspace_memory_bytes,
                            fanout_diagnostics)
+    distributed === nothing || distributed_broadcast!(distributed, Ω)
     Y = Ps * Ω
     for _ in 1:rsvd_poweriter
         Y = Ps * (Ps' * Y)

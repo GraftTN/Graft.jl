@@ -178,7 +178,11 @@ function step!(ev::Union{TDVP1,TDVP1_CBE}, ψ::TTNS, H::TTNO, dz::Number)
     if ev.order == 1
         _tdvp1_sweep!(ev, ψ, H, dz; rev=false)
     elseif ev.order == 2
-        fuse_turning = ev isa TDVP1 || !ev.enabled || !(ev.cbe isa LGVDCBE)
+        # A saturated turning edge needs its own reverse site update in
+        # the new partner frame. Do not split the ordinary TDVP turn.
+        children = ψ.topo.children[ψ.topo.root]
+        fuse_turning = ev isa TDVP1 || !ev.enabled || ev.cbe.max_add == 0 ||
+            isempty(children) || dim(virtualspace(ψ, last(children))) != ev.trunc.maxdim
         if fuse_turning
             _tdvp1_sweep!(ev, ψ, H, dz / 2; rev=false, terminal_dz=dz)
             _tdvp1_sweep!(ev, ψ, H, dz / 2; rev=true,
@@ -197,7 +201,9 @@ end
 function _tdvp1_sweep!(
         ev::Union{TDVP1,TDVP1_CBE}, ψ::TTNS, H::TTNO, dz::Number;
         rev::Bool, terminal_dz::Union{Nothing,Number}=nothing,
-        skip_initial_site::Bool=false)
+        skip_initial_site::Bool=false,
+        rotation=ev isa TDVP1_CBE && ev.enabled && ev.cbe.max_add > 0 ? ev : nothing,
+        saturated::Union{Nothing,BitVector}=nothing)
     t = ψ.topo
     cache = ev.cache::EnvCache
     order = rev ? reverse(postorder(t)) : postorder(t)
@@ -207,31 +213,41 @@ function _tdvp1_sweep!(
     for i in eachindex(order)
         n = order[i]
         @assert ψ.center == n
+        seg = i == lastindex(order) ? nothing : path_between(t, n, order[i + 1])
+        rotated = false
         if !(skip_initial_site && i == firstindex(order))
             # The order-two public step replaces the two consecutive
             # turning-site half steps by one full step on the forward sweep.
             site_dz = terminal_dz !== nothing && i == lastindex(order) ?
                 terminal_dz : dz
-            h1 = eff_h1(cache, ψ, H, n;
-                        threaded_channels=ev.threaded_channels,
-                        channel_slices=ev.channel_slices,
-                        channel_minbatch=ev.channel_minbatch,
-                        channel_min_flops=ev.channel_min_flops,
-                        channel_memory_cap_bytes=ev.channel_memory_cap_bytes,
-                        distributed=ev.distributed)
-            A, _ = _effective_exponentiate(
-                ev.distributed, h1, site_dz, ψ.tensors[n];
-                ishermitian=herm, krylovdim=ev.krylovdim, tol=ev.tol,
-                eager=ev.eager)
-            update_tensor!(ψ, n, A; caches=(cache,))
+            # Every edge has a site -> backward-link pair in postorder.
+            # On the return sweep a sibling crossing can start with gauge
+            # moves; never add an extra site exponential at their junction.
+            if rotation !== nothing && !iszero(dz) && seg !== nothing &&
+                    (t.parent[n] == seg[2]) != rev
+                v = seg[2]
+                child = rev ? v : n
+                at_cap = saturated === nothing ?
+                    dim(virtualspace(ψ, child)) == rotation.trunc.maxdim : saturated[child]
+                if at_cap
+                    E = _saturated_complement(rotation, ψ, H, n, v, dz)
+                    if E !== nothing
+                        _pad_partner!(cache, ψ, n, v, _lgvd_next_frame(ψ, n, v), E)
+                        rotated = true
+                    end
+                end
+            end
+            _tdvp1_site_forward!(ev, ψ, H, n, site_dz; hermitian=herm)
         end
         # walk to the next update site, backward-evolving the links that the
         # splitting assigns to this sweep direction
         i == lastindex(order) && break
-        seg = path_between(t, n, order[i + 1])
         for j in 2:length(seg)
             u, v = seg[j - 1], seg[j]
-            if (t.parent[u] == v) != rev       # child→parent in fwd, parent→child in rev
+            if rotated && j == 2
+                trim = _trim_toward!(cache, ψ, u, v, rotation.trunc)
+                _tdvp1_backward_link_move!(ev, ψ, H, u, v, dz, trim.link; hermitian=herm)
+            elseif (t.parent[u] == v) != rev   # child→parent in fwd, parent→child in rev
                 _evolve_link_and_move!(ev, ψ, H, u, v, dz; herm)
             else
                 move_center!(ψ, v; cache)      # plain gauge move, no link evolution

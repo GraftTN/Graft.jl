@@ -761,17 +761,7 @@ end
     @test F._fit_operator_overlap(uφ, uO, uψ) ≈
           inner(uφ, apply(uO, uψ; center=center(uφ))) rtol=1e-12 atol=1e-12
 
-    # GlobalKrylov and linsolve! both use the same _GKOperator matvec.  Check
-    # it directly against the retained legacy materialize-then-fit route, then
-    # execute one deliberately tiny shifted solve smoke path.
-    E = Graft.Evolution
-    gktemplate = copy(φ)
-    gkop = E._GKOperator(O, gktemplate, 1, 0.0, false)
-    gkx = E._GKState(copy(ψ), gktemplate, 1, 0.0, false)
-    gk_direct = gkop(gkx).ψ
-    gk_legacy = copy(gktemplate)
-    fit!(gk_legacy, apply(O, ψ; center=center(gk_legacy)); nsweeps=1, tol=0.0)
-    @test norm(to_dense(gk_direct) - to_dense(gk_legacy)) <= 1e-10
+    # Execute a deliberately tiny shifted solve smoke path.
     solve_state = copy(φ)
     _, solve_info = linsolve!(solve_state, O, copy(ψ); a0=1.0, a1=0.1,
                                krylovdim=2, maxiter=1, tol=1e-6,

@@ -51,8 +51,7 @@ function flip_edge!(network, child)
     return network
 end
 
-# Match categorical_coordinates' site order. Graded to_dense(TTNO) uses
-# apply, so it cannot independently validate a change of operator gauge.
+# Match categorical_coordinates' site order for the direct sandwich checks.
 function two_level_basis(T, topo, phys)
     charge = sectortype(first(values(phys)))
     return [product_ttns(T, topo, phys,

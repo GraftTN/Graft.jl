@@ -11,7 +11,7 @@ using Graft
 using Graft.Backend: TensorMap, codomain, dim, ←, ℂ
 using Graft.Contractions: zip_exterior_metrics
 using Graft.Networks: ZipOperator, hasphys, zip_compress
-using Graft.Trees: edges, postorder
+using Graft.Trees: edges
 using GraftTestUtils: random_ttns, to_dense
 using LinearAlgebra: LinearAlgebra, Hermitian, Symmetric, Diagonal, I, norm, qr
 using Random: Xoshiro
@@ -32,9 +32,6 @@ const SETTINGS = (;
     krylovdim=8,
     gram_rtol=1e-12,
     step_rtol=1e-6,
-    fixed_tol=1e-8,
-    fit_tol=1e-10,
-    fit_sweeps=4,
     ancillary_order=2,
     tdvp_order=2,
     tdvp_krylovdim=30,
@@ -47,7 +44,6 @@ const LAYOUTS = (:chain, :tree)
 # schedule => (opening evolver, evolver of all later steps)
 const SCHEDULES = (;
     strict_gk=(:strict_gk, :tdvp2),
-    fixed_gk=(:fixed_gk, :tdvp2),
     adaptive_gk=(:adaptive_gk, :tdvp2),
     adaptive_gk_throughout=(:adaptive_gk, :adaptive_gk),
     gse_tdvp1=(:gse_tdvp1, :tdvp2),
@@ -198,29 +194,12 @@ function rung_settings(chi::Int, dtau::Float64)
     return (; chi, dtau, trunc, zip_maxdim=2chi)
 end
 
-struct PreExpandedKrylov
-    propagator::GlobalKrylov
-    trunc::TruncationScheme
-end
-
-function _advance!(ev::PreExpandedKrylov, psi, H, dz)
-    t = topology(psi)
-    for child in postorder(t)
-        t.parent[child] == 0 && continue
-        expand!(psi, H, (child, t.parent[child]); scheme=:exact, trunc=ev.trunc,
-                max_add=ev.trunc.maxdim)
-    end
-    return step!(ev.propagator, psi, H, dz)
-end
 _advance!(ev, psi, H, dz) = step!(ev, psi, H, dz)
 
 function opening_evolver(kind::Symbol, rung; strict_krylovdim=4)
     s = SETTINGS
     if kind === :strict_gk
         return DirectKrylovBootstrap(; krylovdim=strict_krylovdim)
-    elseif kind === :fixed_gk
-        return PreExpandedKrylov(GlobalKrylov(; krylovdim=s.krylovdim, tol=s.fixed_tol,
-            fit_nsweeps=s.fit_sweeps, fit_tol=s.fit_tol), rung.trunc)
     elseif kind === :adaptive_gk
         return AdaptiveGlobalKrylov(; krylovdim=s.krylovdim, zip_maxdim=rung.zip_maxdim,
             basis_trunc=rung.trunc, output_trunc=rung.trunc, gram_rtol=s.gram_rtol,
@@ -294,14 +273,6 @@ function _diagnostics(ev::DirectKrylovBootstrap, psi)
     return (; retained_basis_bytes="see strict_basis_bytes",
         krylov_dimension=info.retained_dimension, gram_condition=info.gram_condition,
         projected_residual=info.projected_residual, output_bytes=_payload(psi), _NO_ZIP...)
-end
-
-function _diagnostics(ev::PreExpandedKrylov, psi)
-    info = ev.propagator.last_info
-    # KrylovKit keeps at most `krylovdim` vectors on the fixed manifold.
-    return (; retained_basis_bytes=min(info.numops, SETTINGS.krylovdim) * _payload(psi),
-        retained_basis_is_upper_estimate=true,
-        converged=info.converged, residual=info.normres, actions=info.numops, _NO_ZIP...)
 end
 
 _diagnostics(::TDVP2, psi) = (; retained_basis_bytes=NOT_APPLICABLE, _NO_ZIP...)

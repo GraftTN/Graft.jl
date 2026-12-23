@@ -77,14 +77,6 @@ PrecompileTools.@compile_workload begin
             ),
             copy(state), operator, -0.01im,
         )
-        Evolution.step!(
-            Evolution.GlobalKrylov(
-                krylovdim=4, maxiter=2, tol=1e-8,
-                fit_nsweeps=1, fit_tol=1e-8,
-            ),
-            copy(state), operator, -0.01im,
-        )
-
         Evolution.linsolve!(
             copy(state), operator, state;
             a0=1.0, a1=0.01, krylovdim=4, maxiter=2,

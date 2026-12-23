@@ -195,11 +195,8 @@ function _absorb_compression_factor!(O::TTNO, child::Int, factor::AbstractTensor
     parent = t.parent[child]
     parent == 0 && throw(ArgumentError("root has no compression parent edge"))
     slot = childslot(t, parent, child)
-    # `absorb_on_leg` performs the required transpose while reconnecting the
-    # TTNO virtual edge.  Unlike a TTNS gauge move, a factorization link here
-    # is already oriented as the operator-edge reconstruction factor; applying
-    # `pivotal_link` a second time would insert a physical fZ2 parity phase.
-    O.tensors[parent] = absorb_on_leg(O.tensors[parent], factor, slot)
+    # Correct the bend once when reconstruction changes the bond orientation.
+    O.tensors[parent] = absorb_on_leg(O.tensors[parent], pivotal_link(factor), slot)
     return O
 end
 
@@ -404,12 +401,9 @@ function _stage3_split_edge!(O::TTNO, parent::Int, child::Int,
     U, S, Vᴴ, discarded = split_svd_with_error(M, scheme)
     tails = _compression_singular_tail_norms(M, space(S, 1))
     O.tensors[parent] = permute(U, _cp_restore_perm(N, No, slot))
-    # Downward link transport composes the transposed link on the child's
-    # parent domain leg. Unlike a TTNS gauge down-move, a TTNO operator-edge
-    # reconstruction link is already correctly oriented: adding the
-    # `pivotal_link` twist here would insert a physical fZ2 parity phase on
-    # odd blocks (verified on both dual and non-dual edges).
-    link = transpose(S * Vᴴ)
+    # Repartitioning U bends the new bond. Correct the orientation change on
+    # the transposed link before composing it with the child's parent leg.
+    link = pivotal_link(transpose(S * Vᴴ))
     childA = O.tensors[child]
     if numin(childA) == 2
         pad = one(scalartype(childA)) * id(domain(childA)[1])

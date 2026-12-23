@@ -25,7 +25,7 @@ onto the current target environment.
 The multi-source form fits `φ ≈ sum_i coeffs[i] * src_i`, or, when `Hs` is
 provided, `φ ≈ sum_i coeffs[i] * Hs[i] * src_i` through direct
 target-bra/operator/source-ket contractions.  The operator-weighted form is
-the compression surface used by GlobalKrylov/GSE-style algorithms and does
+the compression surface used by GSE-style algorithms and does
 not materialize a bond-expanded exact TTNO application.
 """
 function fit!(φ::TTNS, ψ::TTNS; nsweeps::Int=4, tol::Float64=1e-10,

@@ -29,7 +29,7 @@ const Parallel = GraftParallel.Parallel
 using .Backend
 using .Trees
 using .Networks
-using .Contractions: EnvCache, inner
+using .Contractions: EnvCache, build_env, inner
 using .Symbolic
 using .Parallel: threaded_foreach
 
@@ -372,37 +372,25 @@ function categorical_coordinates(ψ::TTNS)
 end
 
 """
-    _to_dense_graded_action(O::TTNO) -> Matrix
+    _to_dense_graded_sandwich(O::TTNO) -> Matrix
 
-Build a small abelian graded TTNO's matrix from its exact action on the product
-sector basis.  Opening both operator physical legs in a raw `ncon` contraction
-does not retain the categorical leg ordering needed for fermionic exchange;
-the action path already does.  This is deliberately an ED/test oracle, never a
-production lowering or compression path.
+Build a small abelian graded TTNO's matrix from direct product-sector basis
+sandwiches, without using `apply` or changing the operator's gauge.
 """
-function _to_dense_graded_action(O::TTNO)
+function _to_dense_graded_sandwich(O::TTNO)
     t = O.topo
     T = promote_type(eltype(O), ComplexF64)
     states = _graded_product_states(O, T)
     D = length(states)
 
-    # `to_dense(ψ)` is a raw small-network contraction and can carry a
-    # representation-dependent graded phase after a virtual leg is flipped.
-    # Matrix elements against the same product-state basis are instead the
-    # categorical action invariant. A neutral TTNO cannot connect distinct
-    # root sectors, so those entries are exactly zero without attempting an
-    # invalid inner product between incompatible charge spaces.
     result = zeros(T, D, D)
     root = t.root
-    plan_cache = EnvCache(t)
+    cache = EnvCache(t)
     for (column, input) in enumerate(states)
-        output = apply(O, input; optimize=false)
-        output_root = domain(output.tensors[root])[1]
+        output_root = fuse(virtualspace(input, root) ⊗ virtualspace(O, root))
         for (row, bra) in enumerate(states)
-            domain(bra.tensors[root])[1] == output_root || continue
-            result[row, column] = T(inner(
-                bra, output; plan_cache, optimize=false,
-            ))
+            virtualspace(bra, root) == output_root || continue
+            result[row, column] = build_env(cache, input, O, bra, root, 0)
         end
     end
     return result
@@ -413,14 +401,14 @@ end
 
 Dense matrix of a TTNO (small trees only), in the same physical-site ordering
 as `to_dense(ψ)`. Complex-space TTNOs use the direct network contraction;
-abelian graded TTNOs use exact action matrix elements on the product-sector
+abelian graded TTNOs use direct matrix elements on the product-sector
 basis so fermionic braiding and virtual pivotal orientation are retained.
 Multi-channel/non-abelian fusion is rejected by the existing `product_ttns`
 basis constructor rather than approximated densely.
 """
 function to_dense(O::TTNO)
     spacetype(O) === ComplexSpace && return _to_dense_direct(O)
-    return _to_dense_graded_action(O)
+    return _to_dense_graded_sandwich(O)
 end
 
 """
@@ -539,7 +527,7 @@ end
 
 Enlarge every virtual bond of `ψ` to at least `dim(bond)` by zero-padding the
 bond sector. The state vector is unchanged (padded sectors are zero-filled).
-Used by fixed-manifold evolver fixtures (GlobalKrylov, ImplicitLogTime) that
+Used by fixed-manifold evolver fixtures (ImplicitLogTime) that
 need a bond-padded start from the minimal `|I⟩` (§05 plan §2.4).
 """
 function pad_bonds!(ψ::TTNS, bond)

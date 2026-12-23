@@ -2,14 +2,14 @@ import GraftFoundation
 import GraftEvolution
 import Random
 using GraftEvolution: AbstractCBE, CBESelectionInfo, LGVDCBEInfo,
-    PredictorCBE, PredictorLegacyCBE, NaiveCBE, LGVDCBE, TDVP1_CBE, step!
+    PredictorCBE, NaiveCBE, LGVDCBE, TDVP1_CBE, TDVP1_LSE, step!
 using GraftFoundation: TensorMap, TruncationScheme, binary_topology, blocks, catdomain,
     codomain, domain, dim, FermionParity, Vect, isleaf, left_null, mps_topology, nnodes,
-    nodeid, norm, permute, star_topology, ℂ, ←, ⊗
+    nodeid, norm, permute, star_topology, TruncationScheme, ℂ, ←, ⊗
 using GraftNetworks: center, check_arrows, virtualspace
-using GraftSymbolic: OpSum, SiteOp, Term, spin_ops
+using GraftSymbolic: OpSum, SiteOp, Term, fermion_ops_z2, spin_ops
 using GraftTTNOBuild: ttno_from_opsum
-using GraftTestUtils: product_ttns
+using GraftTestUtils: categorical_coordinates, product_ttns, to_dense
 using LinearAlgebra: adjoint, transpose
 using Random: Xoshiro, randn!
 using Test
@@ -27,11 +27,9 @@ end
 @testset "typed TDVP-only CBE strategies" begin
     @test TDVP1_CBE().cbe isa PredictorCBE
     @test PredictorCBE() isa AbstractCBE
-    @test PredictorLegacyCBE() isa AbstractCBE
     @test NaiveCBE(rng=Xoshiro(11)) isa AbstractCBE
     @test LGVDCBE() isa AbstractCBE
     @test_throws UndefKeywordError NaiveCBE()
-    @test typeof(TDVP1_CBE(cbe=PredictorLegacyCBE()).cbe) === PredictorLegacyCBE
     @test TDVP1_CBE(cbe=NaiveCBE(rng=Xoshiro(12))).cbe.rng isa Xoshiro
 
     lgvd = LGVDCBE()
@@ -40,6 +38,53 @@ end
     @test lgvd.trim_threshold == 1e-12
     @test fieldtype(CBESelectionInfo, :selected_rank) === Int
     @test fieldtype(LGVDCBEInfo, :strict_schedule_applied) === Bool
+end
+
+@testset "Local expansion replaces a saturated bond before the link move" begin
+    cap = TruncationScheme(maxdim=1)
+    function methods_at_cap(order)
+        common = (; order, trunc=cap, verbose=false)
+        return (TDVP1_LSE(; common..., max_add=1),
+                TDVP1_CBE(; common..., cbe=PredictorCBE(max_add=1)),
+                TDVP1_CBE(; common..., cbe=NaiveCBE(rng=Xoshiro(37), max_add=1,
+                                                     poweriter=1)))
+    end
+
+    # At rank one, a single-site update alone cannot flip either spin.
+    tree = star_topology(3, 1)
+    spin = spin_ops()
+    terms = OpSum() + Term(1.0, SiteOp(:center, :X, spin.X), SiteOp(:b1_1, :X, spin.X))
+    H = ttno_from_opsum(terms, tree, Dict(s => spin.P for s in tree.ids); hermitian=true)
+    seed = product_ttns(ComplexF64, tree, Dict(s => [1, 0] for s in tree.ids))
+    flipped = product_ttns(ComplexF64, tree,
+        Dict(s => (s in (:center, :b1_1) ? [0, 1] : [1, 0]) for s in tree.ids))
+    for ev in methods_at_cap(1)
+        ψ = copy(seed)
+        step!(ev, ψ, H, -im * (π / 2))
+        @test norm(to_dense(ψ) + im * to_dense(flipped)) < 1e-10
+        @test center(ψ) == tree.root && check_arrows(ψ)
+        @test all(dim(virtualspace(ψ, c)) == 1 for c in tree.children[tree.root])
+    end
+
+    # Each half-step retains the hopping amplitude -i sin(π/3), not the
+    # old sector's cos(π/3). The second hop must switch the parity back.
+    t = mps_topology(2)
+    f = fermion_ops_z2()
+    phys = Dict(s => f.P for s in t.ids)
+    hopping = OpSum() +
+        Term(1.0, SiteOp(:site1, :Cd, f.Cd), SiteOp(:site2, :C, f.C)) +
+        Term(1.0, SiteOp(:site2, :Cd, f.Cd), SiteOp(:site1, :C, f.C))
+    hop = ttno_from_opsum(hopping, t, phys; hermitian=true)
+    ket = product_ttns(ComplexF64, t, phys,
+        Dict(:site1 => FermionParity(0), :site2 => FermionParity(1)))
+    ref = -0.75 * categorical_coordinates(ket)
+    for ev in methods_at_cap(2)
+        ψ = copy(ket)
+        step!(ev, ψ, hop, -im * (2π / 3))
+        @test norm(categorical_coordinates(ψ) - ref) < 1e-10
+        @test dim(virtualspace(ψ, only(t.children[t.root]))) == 1
+        @test check_arrows(ψ)
+    end
 end
 
 @testset "partner injection preserves explicit domain order" begin
