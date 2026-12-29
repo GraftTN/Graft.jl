@@ -18,7 +18,7 @@ using GraftTestUtils: product_ttns
 using LinearAlgebra: Symmetric, diag, dot, eigen, norm, normalize
 
 export HandoffSettings, is_approved, HandoffFixture, HandoffRecord, LAYOUTS, bath_star,
-    layout_model, star_reference, handoff_fixture, bug_evolver, run_handoff,
+    layout_model, star_reference, handoff_fixture, bug_evolver, gse_evolver, run_handoff,
     within_budget, occupation_errors, ed_coordinates, ed_evolve, ed_occupations, bond_dimensions
 
 const LAYOUTS = (:direct, :ftps)
@@ -85,6 +85,21 @@ const APPROVED_SETTINGS = HandoffSettings()
 
 "Whether every value equals the approved pre-registration."
 is_approved(settings::HandoffSettings) = settings === APPROVED_SETTINGS
+
+# Workspace admission limit per operator preparation or zip; it never lowers a
+# rank. Not part of the approved settings: chosen equal to the BUG cap, 1 GiB.
+const ZIP_MEMORY_CAP_BYTES = 2^30
+
+function gse_evolver(settings::HandoffSettings; reverse::Bool)
+    is_approved(settings) || throw(ArgumentError("handoff settings are not the approved ones"))
+    return TDVP1_GSE(; ancillary_order=settings.ancillary_order,
+        ancillary_shift=settings.ancillary_shift, zip_maxdim=settings.zip_maxdim,
+        memory_cap_bytes=ZIP_MEMORY_CAP_BYTES, ancillary_trunc=settings.ancillary_trunc,
+        trunc=settings.state_trunc, max_add=settings.max_add,
+        enrichment_atol=settings.enrichment_atol, enrichment_rtol=settings.enrichment_rtol,
+        reverse, order=settings.tdvp_order, krylovdim=settings.tdvp_krylovdim,
+        tol=settings.tdvp_tol, verbose=false)
+end
 
 """
     bug_evolver(settings, order) -> BUG
@@ -158,7 +173,7 @@ function hamiltonian(model, ops)
         H += Term(amplitude, SiteOp(a, :Cd, ops.Cd), SiteOp(b, :C, ops.C))
         H += Term(amplitude, SiteOp(b, :Cd, ops.Cd), SiteOp(a, :C, ops.C))
     end
-    physical = Dict(site => ops.P for site in (UP_MODES..., DOWN_MODES...))
+    physical = Dict(nodeid(model.topology, n) => ops.P for n in 1:nnodes(model.topology))
     return ttno_from_opsum(H, model.topology, physical; hermitian=true), physical
 end
 

@@ -10,21 +10,6 @@ using Graft, Printf
 include("siam_handoff.jl")
 using .SIAMHandoff
 
-# Workspace admission limit per operator preparation or zip; it never lowers a
-# rank. Not part of the approved settings: chosen equal to the BUG cap, 1 GiB.
-const ZIP_MEMORY_CAP_BYTES = 2^30
-
-function gse_evolver(settings; reverse)
-    is_approved(settings) || throw(ArgumentError("handoff settings are not the approved ones"))
-    return TDVP1_GSE(; ancillary_order=settings.ancillary_order,
-        ancillary_shift=settings.ancillary_shift, zip_maxdim=settings.zip_maxdim,
-        memory_cap_bytes=ZIP_MEMORY_CAP_BYTES, ancillary_trunc=settings.ancillary_trunc,
-        trunc=settings.state_trunc, max_add=settings.max_add,
-        enrichment_atol=settings.enrichment_atol, enrichment_rtol=settings.enrichment_rtol,
-        reverse, order=settings.tdvp_order, krylovdim=settings.tdvp_krylovdim,
-        tol=settings.tdvp_tol, verbose=false)
-end
-
 function report(label, record, budget, seed_atol, gse)
     n_up, n_dn = occupation_errors(record.occupations, record.exact)
     in_budget = within_budget(record, budget)
